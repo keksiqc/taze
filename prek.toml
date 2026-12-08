@@ -23,7 +23,7 @@ hooks = [
 
 [[repos]]
 repo = "https://github.com/commitizen-tools/commitizen"
-rev = "f690817de25831a37094ca35af5ada05c909ff1c"  # frozen: v4.19.3
+rev = "fb3d172721d67324b2b85cce07abe9caa3cea492"  # frozen: v4.20.1
 hooks = [
   { id = "commitizen" },
   { id = "commitizen-branch" },
@@ -31,21 +31,21 @@ hooks = [
 
 [[repos]]
 repo = "https://github.com/astral-sh/uv-pre-commit"
-rev = "46787482b9fb2003c56e0f7592e312ef381829d9"  # frozen: 0.13.6
+rev = "a4082238db3c89d91d857df2399780762c2cdf73"  # frozen: 0.13.13
 hooks = [
   { id = "uv-lock" },
 ]
 
 [[repos]]
 repo = "https://github.com/astral-sh/ty-pre-commit"
-rev = "70aae47092a06c153286d0ff6c87b282ed865be8"  # frozen: v0.0.94
+rev = "22c2950f1fa39cfbf1d44b790dbf624c9ca032c8"  # frozen: v1.3.0
 hooks = [
   { id = "ty" },
 ]
 
 [[repos]]
 repo = "https://github.com/astral-sh/ruff-pre-commit"
-rev = "25bcf95026b96e2dd3c0aec3090c3d6ef6ca2e6c"  # frozen: v0.17.3
+rev = "9026c9127e153371d7a78dfcb0c45ae2046a3d10"  # frozen: v0.17.6
 hooks = [
   { id = "ruff-format" },
   { id = "ruff-check", args = ["--fix"] },
@@ -53,7 +53,7 @@ hooks = [
 
 [[repos]]
 repo = "https://github.com/tombi-toml/tombi-pre-commit"
-rev = "0b38d622dd760f14333c8cf6b49cd6588f7d2427"  # frozen: v1.9.7
+rev = "26cd0bb1497f53caf41ea4990acfca823d866cef"  # frozen: v1.11.4
 hooks = [
   { id = "tombi-format" },
   { id = "tombi-lint" },
