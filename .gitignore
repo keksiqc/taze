@@ -23,3 +23,5 @@ htmlcov/
 
 # Local credentials
 .pypirc
+
+.agents/
