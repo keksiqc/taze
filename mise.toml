@@ -11,7 +11,11 @@ python = [
 uv_venv_auto = "create|source"
 
 [hooks]
-enter = "prek install"
+enter = [
+  "uv sync",
+  "uv run prek install",
+  "uvx library-skills -s typer -y",
+]
 
 [tasks.fix]
 description = "Apply formatting and lint fixes"
