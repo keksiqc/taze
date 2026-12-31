@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 import msgspec
 
 from taze.models import MODES
+from taze.versioning import normalize_name
 
 
 if TYPE_CHECKING:
@@ -53,6 +54,7 @@ class TazeConfig(msgspec.Struct, frozen=True):
     concurrency: int = 10
     request_timeout: float = 10.0
     retries: int = 2
+    dry_run: bool = False
     write: bool = False
     install: bool = False
     update: bool = False
@@ -137,7 +139,12 @@ def _type_name(annotation: Any) -> str:
 def _coerce_env_value(raw: str, annotation: Any) -> Any:
     """Coerce a raw environment string toward one of a field's accepted types."""
     if annotation is bool:
-        return raw.strip().lower() in {"1", "true", "yes", "on"}
+        value = raw.strip().lower()
+        if value in {"1", "true", "yes", "on"}:
+            return True
+        if value in {"0", "false", "no", "off"}:
+            return False
+        raise ValueError("expected a boolean")
     if annotation in (int, float, str):
         return annotation(raw)
     for member in getattr(annotation, "__args__", ()):
@@ -182,7 +189,7 @@ def package_mode_for(name: str, package_modes: object) -> str | None:
             continue
         if mode != "ignore" and mode not in MODES:
             continue
-        normalized_pattern = pattern.lower().replace("_", "-")
+        normalized_pattern = normalize_name(pattern)
         if normalized_pattern == name:
             return mode
         if pattern.startswith("/") and pattern.endswith("/"):
@@ -191,6 +198,6 @@ def package_mode_for(name: str, package_modes: object) -> str | None:
                     return mode
             except re.error:
                 continue
-        if fnmatch.fnmatchcase(name, pattern.lower().replace("_", "-")):
+        if fnmatch.fnmatchcase(name, normalized_pattern):
             return mode
     return None

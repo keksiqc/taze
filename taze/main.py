@@ -42,6 +42,9 @@ def main(
     ] = None,
     force: Annotated[bool, typer.Option("--force", "-f", help="Bypass the local metadata cache")] = False,
     write: Annotated[bool, typer.Option("--write", "-w", help="Write updates back to file")] = False,
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Preview only, overriding all write and install settings")
+    ] = False,
     install: Annotated[
         bool,
         typer.Option(
@@ -199,6 +202,7 @@ def main(
         concurrency=concurrency,
         request_timeout=request_timeout,
         retries=retries,
+        dry_run=dry_run,
         write=write,
         install=install,
         update=update,

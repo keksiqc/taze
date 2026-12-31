@@ -112,6 +112,9 @@ class ResolvePolicy:
     def pre(self) -> bool:
         return self.mode in PRE_RELEASE_MODES
 
+    def pre_for(self, info: DepInfo) -> bool:
+        return self.mode_for(info) in PRE_RELEASE_MODES
+
     def maturity_period_for(self, name: str) -> int:
         return 0 if self.maturity_exclude.matches_name(name) else self.maturity_period
 
@@ -163,6 +166,8 @@ def resolve_deps(
 ) -> list[DepInfo]:
     """Filter ``infos`` by the policy, then fetch registry metadata for the rest concurrently."""
     selected = [info for info in infos if policy.wants(info)]
+    if on_progress is not None and len(selected) < len(infos):
+        on_progress(len(infos) - len(selected))
     if not selected:
         return selected
 
@@ -202,7 +207,7 @@ def _fetch_action(info: DepInfo, policy: ResolvePolicy, *, cache: Cache | None) 
         info.action_repo or info.name,
         current_version=info.current,
         mode=policy.mode_for(info),
-        pre=policy.pre,
+        pre=policy.pre_for(info),
         maturity_period=policy.maturity_period_for(info.name),
         exclude_ranges=policy.exclude.ranges(info.name),
         include_ranges=policy.include.ranges(info.name),
@@ -246,7 +251,7 @@ def _lookup(
 ) -> PypiResolution:
     return fetch_pypi_info(
         info.name,
-        pre=policy.pre,
+        pre=policy.pre_for(info),
         current_version=info.current,
         specifier=specifier,
         mode=mode,

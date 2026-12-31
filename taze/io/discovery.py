@@ -40,7 +40,11 @@ def discover_files(
     """Find supported dependency files, without descending into ignored workspaces."""
     root = root.resolve()
     if not recursive:
-        return _files_in(root, github_actions=github_actions)
+        return [
+            path
+            for path in _files_in(root, github_actions=github_actions)
+            if _safe_file(path, root) and not _ignored(path.relative_to(root), ignore_paths)
+        ]
 
     found: list[Path] = []
     for current, dirs, _files in os.walk(root):
@@ -54,7 +58,7 @@ def discover_files(
         ]
         found.extend(_files_in(directory, github_actions=github_actions))
     return sorted(
-        {path for path in found if not _ignored(path.relative_to(root), ignore_paths)},
+        {path for path in found if _safe_file(path, root) and not _ignored(path.relative_to(root), ignore_paths)},
     )
 
 
@@ -93,3 +97,7 @@ def _ignored(relative: Path, patterns: tuple[str, ...]) -> bool:
 
 def _is_workspace_root(path: Path) -> bool:
     return (path / ".git").exists() or (path / "pnpm-workspace.yaml").is_file()
+
+
+def _safe_file(path: Path, root: Path) -> bool:
+    return not path.is_symlink() and path.resolve().is_relative_to(root)

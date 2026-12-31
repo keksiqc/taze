@@ -6,7 +6,7 @@ import re
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import NoReturn
+from typing import Any, NoReturn
 
 import typer
 from packaging.version import Version
@@ -14,13 +14,21 @@ from rich.progress import BarColumn, MofNCompleteColumn, Progress, TextColumn, T
 from rich.prompt import Confirm
 
 from taze.config import TazeConfig
+from taze.core.plan import plan_updates
 from taze.core.resolution import ResolvePolicy, resolve_deps
-from taze.io.actions import is_action_file, is_pinnable, parse_actions, write_action_updates
+from taze.io.actions import is_action_file, parse_actions
 from taze.io.cache import load_cache, save_cache
 from taze.io.discovery import discover_files
-from taze.io.installers import install_command
-from taze.io.parsers import parse_project_name, parse_pyproject_deps, parse_requirements, parse_requires_python
-from taze.io.writers import write_pyproject_updates, write_requirements_updates
+from taze.io.installers import install_commands
+from taze.io.parsers import (
+    SourcePolicy,
+    parse_project_name,
+    parse_pyproject_deps,
+    parse_requirements,
+    parse_requires_python,
+    read_project_data,
+    source_policy,
+)
 from taze.models import MODES, DepInfo
 from taze.registries import github
 from taze.registries.pypi import minimum_python
@@ -41,6 +49,7 @@ class RunOptions:
     write: bool
     install: bool
     action_style: str
+    pin_actions: bool
 
 
 @dataclass
@@ -50,6 +59,9 @@ class Workspace:
     groups: Resolved = field(default_factory=dict)
     local_package_names: set[str] = field(default_factory=set)
     project_pythons: dict[Path, Version] = field(default_factory=dict)
+    project_sources: dict[Path, SourcePolicy] = field(default_factory=dict)
+    incomplete: bool = False
+    originals: dict[Path, bytes] = field(default_factory=dict)
 
     def python_for(self, file_path: Path) -> Version | None:
         """The ``requires-python`` floor of the nearest enclosing project, if any."""
@@ -57,6 +69,15 @@ class Workspace:
             if directory in self.project_pythons:
                 return self.project_pythons[directory]
         return None
+
+    def allows(self, path: Path, info: DepInfo) -> bool:
+        if info.source == "github-actions":
+            return True
+        # Source rules from enclosing projects (including the uv workspace
+        # root) apply to nested requirements as well.
+        return all(
+            policy.allows(info.name) for parent, policy in self.project_sources.items() if path.is_relative_to(parent)
+        )
 
     @property
     def package_count(self) -> int:
@@ -78,53 +99,77 @@ def run(root: Path, cfg: TazeConfig, *, no_retry: bool = False) -> None:
         _fail(f"Invalid dependency filter: {error}")
     resolved = _resolve(workspace, policy, cfg)
 
-    if cfg.output_json:
-        render_json(
-            {str(path): groups for path, groups in resolved.items()}, mode=cfg.mode, show_up_to_date=cfg.all_deps
-        )
-        if options.write:
-            _write_all(resolved, cfg, options, quiet=True)
-        _exit(cfg, _count_outdated(resolved, cfg.mode))
+    if cfg.interactive:
+        resolved = _select_interactively(resolved, cfg, _file_labels(resolved, root))
+        console.print()
 
     total_outdated = _count_outdated(resolved, cfg.mode)
-    if cfg.interactive and not cfg.silent:
-        resolved = _select_interactively(resolved, cfg, _file_labels(resolved, root))
-        total_outdated = _count_outdated(resolved, cfg.mode)
-        console.print()
-        if total_outdated == 0:
-            raise typer.Exit(0)
-
-    if total_outdated == 0 and not _has_pinnable_actions(resolved, cfg, options):
-        if not cfg.silent:
-            console.print("[green]dependencies are already up-to-date[/]")
-        raise typer.Exit(0)
-
-    write, install = options.write, options.install
+    errors = sum(info.fetch_error for groups in resolved.values() for info in _flatten(groups))
+    # Plan against the same resolved data for every output format. Dry runs
+    # prepare edits but never apply them, even if local config says to write.
+    try:
+        plan = plan_updates(
+            resolved,
+            mode=cfg.mode,
+            action_style=options.action_style,
+            pin_actions=options.pin_actions,
+            originals=workspace.originals,
+        )
+    except (OSError, ValueError) as error:
+        _fail(f"Cannot plan updates: {error}", silent=cfg.silent)
+    targets = plan.targets
     if not cfg.silent:
-        console.print()
-        _render_all(resolved, cfg, _file_labels(resolved, root))
-        if cfg.interactive and not write:
+        for path, groups in resolved.items():
+            skipped = [
+                info.name
+                for info in _flatten(groups)
+                if info.is_outdated and info.is_shown(cfg.mode) and info.declaration not in targets.get(str(path), {})
+            ]
+            if skipped:
+                error_console.print(f"[yellow]![/] {path}: skipped unsafe or unsupported updates: {', '.join(skipped)}")
+    write, install = options.write, options.install
+    pin_only = options.pin_actions and not cfg.dry_run
+    if cfg.output_json:
+        render_json(
+            {str(path): groups for path, groups in resolved.items()},
+            mode=cfg.mode,
+            show_up_to_date=cfg.all_deps,
+            targets=targets,
+        )
+    elif not cfg.silent:
+        if total_outdated or errors or cfg.all_deps or plan.count:
+            console.print()
+            _render_all(resolved, cfg, _file_labels(resolved, root))
+        else:
+            console.print("[green]dependencies are already up-to-date[/]")
+        if cfg.interactive and not write and not cfg.dry_run and plan.count:
             write = Confirm.ask("  [green]Write updates?[/]", default=True, console=console)
             console.print()
 
-    if write:
-        written = _write_all(resolved, cfg, options)
-        if written and not cfg.silent:
+    selected = plan.for_write(write=write, pin_actions=pin_only)
+    if selected.count:
+        try:
+            selected.apply()
+        except (OSError, ValueError) as error:
+            _fail(str(error), silent=cfg.silent)
+        if not (cfg.silent or cfg.output_json):
+            for edit in selected.edits:
+                console.print(f"  [green]✓[/]  Wrote [bold]{edit.count}[/] update(s) to [cyan]{edit.path.name}[/]")
             console.print()
-            if cfg.interactive and not install:
+            if cfg.interactive and not install and selected.python_files:
                 install = Confirm.ask("  [green]Install now?[/]", default=True, console=console)
                 console.print()
             elif not install:
-                command = " ".join(install_command(_install_dir(resolved, root)))
-                console.print(f"  [dim]Run [cyan]{command}[/] to install the updates.[/]")
-    elif not cfg.silent:
-        console.print(f"  [dim]Run [cyan]taze -w[/] to write {total_outdated} update(s)[/]")
+                for directory, command in install_commands(selected.python_files, root):
+                    console.print(f"  [dim]Run [cyan]{' '.join(command)}[/] in {directory} to install the updates.[/]")
+    elif plan.count and not (cfg.silent or cfg.output_json):
+        console.print(f"  [dim]Run [cyan]taze -w[/] to write {plan.count} update(s)[/]")
         console.print()
 
-    if install:
-        _install(_install_dir(resolved, root), silent=cfg.silent)
-
-    _exit(cfg, total_outdated)
+    if install and not cfg.dry_run:
+        for directory, command in install_commands(selected.python_files, root):
+            _install(directory, command, silent=cfg.silent, json_output=cfg.output_json)
+    _exit(cfg, total_outdated + errors + workspace.incomplete)
 
 
 # --- phases -----------------------------------------------------------------
@@ -139,9 +184,18 @@ def _validate(cfg: TazeConfig) -> RunOptions:
         _fail("--github-actions-style must be auto, tag, or sha")
     if cfg.concurrency < 1 or cfg.request_timeout <= 0 or cfg.retries < 0 or cfg.maturity_period < 0:
         _fail("concurrency, timeout, and maturity-period must be positive; retries cannot be negative")
-    style = "sha" if cfg.github_actions_pin and cfg.github_actions_style == "auto" else cfg.github_actions_style
-    install = cfg.install or cfg.update
-    return RunOptions(write=cfg.write or install or cfg.github_actions_pin, install=install, action_style=style)
+    if cfg.interactive and (cfg.output_json or cfg.silent):
+        _fail("--interactive cannot be combined with --json or --silent")
+    if cfg.github_actions_pin and cfg.github_actions_style == "tag":
+        _fail("--github-actions-pin requires sha style")
+    style = "sha" if cfg.github_actions_pin else cfg.github_actions_style
+    install = (cfg.install or cfg.update) and not cfg.dry_run
+    return RunOptions(
+        write=(cfg.write or install) and not cfg.dry_run,
+        install=install,
+        action_style=style,
+        pin_actions=cfg.github_actions_pin,
+    )
 
 
 def _collect(root: Path, cfg: TazeConfig) -> Workspace:
@@ -157,37 +211,68 @@ def _collect(root: Path, cfg: TazeConfig) -> Workspace:
         _fail(f"No supported dependency files found in {root}", silent=cfg.silent)
 
     workspace = Workspace()
+    projects: dict[Path, dict[str, Any]] = {}
     for path in files:
         if path.name != "pyproject.toml":
             continue
         try:
-            name = parse_project_name(path)
-            python = minimum_python(parse_requires_python(path))
+            original = path.read_bytes()
+            data = read_project_data(path)
+            if path.read_bytes() != original:
+                raise ValueError("manifest changed while reading")
+            workspace.originals[path] = original
+            projects[path] = data
+            name = parse_project_name(path, data=data)
+            python = minimum_python(parse_requires_python(path, data=data))
+            workspace.project_sources[path.parent] = source_policy(data)
         except (AttributeError, OSError, TypeError, ValueError):
+            workspace.project_sources[path.parent] = SourcePolicy(custom_registry=True)
+            workspace.incomplete = True
             continue
         if name:
             workspace.local_package_names.add(name)
         if python:
             workspace.project_pythons[path.parent] = python
 
+    for directory in {root, *(path.parent for path in files)}:
+        config = directory / "uv.toml"
+        if config.is_file():
+            try:
+                inherited = source_policy({"tool": {"uv": read_project_data(config)}})
+                existing = workspace.project_sources.get(directory, SourcePolicy())
+                workspace.project_sources[directory] = SourcePolicy(
+                    inherited.excluded | existing.excluded, inherited.custom_registry or existing.custom_registry
+                )
+            except (OSError, ValueError, TypeError, AttributeError):
+                workspace.project_sources[directory] = SourcePolicy(custom_registry=True)
+                workspace.incomplete = True
     for path in files:
         try:
-            groups = _parse_file(path)
+            original = workspace.originals.get(path)
+            if original is None:
+                original = path.read_bytes()
+            groups = _parse_file(path, data=projects.get(path))
+            if path.read_bytes() != original:
+                raise ValueError("file changed while reading")
+            workspace.originals[path] = original
         except (AttributeError, OSError, TypeError, UnicodeError, ValueError) as error:
             if not cfg.silent:
                 error_console.print(f"[red]✗[/]  Failed to parse {path}: {error}")
+            workspace.incomplete = True
             continue
         if groups is not None:
-            workspace.groups[path] = groups
+            workspace.groups[path] = {
+                label: [info for info in infos if workspace.allows(path, info)] for label, infos in groups.items()
+            }
 
     if not workspace.groups:
         raise typer.Exit(1)
     return workspace
 
 
-def _parse_file(path: Path) -> FileGroups | None:
+def _parse_file(path: Path, *, data: dict[str, Any] | None = None) -> FileGroups | None:
     if path.name == "pyproject.toml":
-        return parse_pyproject_deps(path)
+        return parse_pyproject_deps(path, data=data)
     if is_action_file(path):
         infos = parse_actions(path)
         return {"github-actions": infos} if infos else None
@@ -253,36 +338,18 @@ def _render_all(resolved: Resolved, cfg: TazeConfig, labels: dict[Path, str]) ->
         render_file(labels[path], groups, mode=cfg.mode, show_up_to_date=cfg.all_deps, sort=cfg.sort, grouped=cfg.group)
 
 
-def _write_all(resolved: Resolved, cfg: TazeConfig, options: RunOptions, *, quiet: bool = False) -> int:
-    total = 0
-    for path, groups in resolved.items():
-        written = _write_file(path, groups, cfg, options)
-        total += written
-        if written and not quiet and not cfg.silent:
-            console.print(f"  [green]✓[/]  Wrote [bold]{written}[/] update(s) to [cyan]{path.name}[/]")
-    return total
-
-
-def _write_file(path: Path, groups: FileGroups, cfg: TazeConfig, options: RunOptions) -> int:
-    """Dispatch to the writer that understands this file's format. Returns the number of updates."""
-    if is_action_file(path):
-        return write_action_updates(
-            path, _flatten(groups), mode=cfg.mode, style=options.action_style, pin_unchanged=cfg.github_actions_pin
-        )
-    if path.name == "pyproject.toml":
-        return write_pyproject_updates(path, groups, mode=cfg.mode)
-    return write_requirements_updates(path, _flatten(groups), mode=cfg.mode)
-
-
-def _install(directory: Path, *, silent: bool) -> None:
-    command = install_command(directory)
+def _install(directory: Path, command: list[str], *, silent: bool, json_output: bool = False) -> None:
     command_text = " ".join(command)
-    if not silent:
+    quiet = silent or json_output
+    if not quiet:
         console.print(f"  [dim]Running [cyan]{command_text}[/]…[/]")
-    result = subprocess.run(command, cwd=directory, capture_output=silent, check=False)
+    try:
+        result = subprocess.run(command, cwd=directory, capture_output=quiet, check=False)
+    except OSError as error:
+        _fail(f"{command_text} failed: {error}", silent=silent)
     if result.returncode != 0:
         _fail(f"[bold]{command_text}[/] failed", silent=silent, code=result.returncode)
-    if not silent:
+    if not quiet:
         console.print(f"  [green]✓[/]  [bold]{command_text}[/] complete")
         console.print()
 
@@ -305,21 +372,9 @@ def _flatten(groups: FileGroups) -> list[DepInfo]:
 
 
 def _count_outdated(resolved: Resolved, mode: str) -> int:
-    return sum(1 for groups in resolved.values() for info in _flatten(groups) if info.is_shown(mode))
-
-
-def _has_pinnable_actions(resolved: Resolved, cfg: TazeConfig, options: RunOptions) -> bool:
-    if not cfg.github_actions_pin:
-        return False
-    return any(
-        info.action_target_sha and is_pinnable(info, options.action_style)
-        for groups in resolved.values()
-        for info in _flatten(groups)
+    return sum(
+        1 for groups in resolved.values() for info in _flatten(groups) if info.is_outdated and info.is_shown(mode)
     )
-
-
-def _install_dir(resolved: Resolved, root: Path) -> Path:
-    return next((path.parent for path in resolved if path.name == "pyproject.toml"), root)
 
 
 def _file_labels(resolved: Resolved, root: Path) -> dict[Path, str]:

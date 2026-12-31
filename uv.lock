@@ -823,6 +823,7 @@ dependencies = [
     { name = "msgspec" },
     { name = "packaging" },
     { name = "rich" },
+    { name = "tomlkit" },
     { name = "typer" },
 ]
 
@@ -841,6 +842,7 @@ requires-dist = [
     { name = "msgspec", specifier = ">=0.23.0" },
     { name = "packaging", specifier = ">=26.4" },
     { name = "rich", specifier = ">=15.0.0" },
+    { name = "tomlkit", specifier = ">=0.15.1" },
     { name = "typer", specifier = ">=0.29.3" },
 ]
 

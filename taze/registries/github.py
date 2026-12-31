@@ -18,6 +18,7 @@ from urllib.parse import quote
 import msgspec
 from packaging.version import InvalidVersion, Version
 
+from taze.io.cache import get_metadata
 from taze.models import pad_partial_version
 from taze.registries.http import is_rate_limited, retry_delay
 from taze.registries.pypi import normalise_version_ranges
@@ -70,21 +71,29 @@ def fetch_github_action_info(
     maturity_exclude_ranges: tuple[str, ...] = (),
     timeout: float = 10.0,
     retries: int = 2,
-    cache: MutableMapping[str, list[dict]] | None = None,
+    cache: MutableMapping[str, object] | None = None,
     force: bool = False,
     precise: bool = False,
 ) -> ActionResolution:
     """Return the best version tag and commit SHA for an action repository."""
-    key = f"github:{repo}"
-    data = None if force else (cache.get(key) if cache else None)
-    if data is None:
-        data = _request_tags(repo, timeout=timeout, retries=max(0, retries))
-        if data is None:
-            return ActionResolution(None, None, None, None)
-        if cache is not None:
-            cache[key] = data
-
-    release_dates = _release_dates(repo, timeout=timeout, retries=max(0, retries)) if maturity_period > 0 else {}
+    repo = repo.lower()
+    data = get_metadata(
+        cache, f"github:{repo}", lambda: _request_tags(repo, timeout=timeout, retries=max(0, retries)), force=force
+    )
+    if not isinstance(data, list):
+        return ActionResolution(None, None, None, None)
+    release_dates = (
+        get_metadata(
+            cache,
+            f"github-releases:{repo}",
+            lambda: _release_dates(repo, timeout=timeout, retries=max(0, retries)),
+            force=force,
+        )
+        if maturity_period > 0
+        else {}
+    )
+    if not isinstance(release_dates, dict):
+        release_dates = {}
     candidates: list[tuple[Version, str, str | None]] = []
     for item in data:
         if not isinstance(item, dict):
@@ -96,22 +105,26 @@ def fetch_github_action_info(
         if version is None or (not pre and version.is_prerelease):
             continue
         sha = item.get("commit", {}).get("sha") if isinstance(item.get("commit"), dict) else None
-        candidates.append((version, tag, sha if isinstance(sha, str) else None))
+        candidates.append(
+            (version, tag, sha if isinstance(sha, str) and re.fullmatch(r"[0-9a-fA-F]{40}", sha) else None)
+        )
     known_tags = {item[1]: item[2] for item in candidates}
+    all_candidates = candidates.copy()
 
     current = parse_action_version(current_version)
     if current is not None:
         candidates = [item for item in candidates if item[0] > current]
+    cutoff = time.time() - maturity_period * 24 * 60 * 60
+    mature_excluded = normalise_version_ranges(maturity_exclude_ranges)
+
+    def mature(item: tuple[Version, str, str | None]) -> bool:
+        if not maturity_period or any(spec.contains(item[0], prereleases=True) for spec in mature_excluded):
+            return True
+        timestamp = release_dates.get(item[1])
+        return isinstance(timestamp, (int, float)) and timestamp <= cutoff
+
     if maturity_period > 0:
-        cutoff = time.time() - maturity_period * 24 * 60 * 60
-        mature_excluded = normalise_version_ranges(maturity_exclude_ranges)
-        candidates = [
-            item
-            for item in candidates
-            if (mature_excluded and any(spec.contains(item[0], prereleases=True) for spec in mature_excluded))
-            or not release_dates.get(item[1])
-            or release_dates[item[1]] <= cutoff
-        ]
+        candidates = [item for item in candidates if mature(item)]
     included = normalise_version_ranges(include_ranges)
     if included:
         candidates = [item for item in candidates if any(spec.contains(item[0], prereleases=True) for spec in included)]
@@ -135,7 +148,19 @@ def fetch_github_action_info(
     if not candidates:
         # Nothing newer, but still report the current tag's SHA so callers can
         # pin an already-up-to-date reference (e.g. --github-actions-pin).
-        return ActionResolution(current_version, None, None, known_tags.get(current_version or ""))
+        current_sha = known_tags.get(current_version or "")
+        if current is not None and not mature((current, current_version or "", current_sha)):
+            # A floating tag is safe to pin only if it points to a known
+            # mature release. Unknown timestamps never bypass the policy.
+            current_sha = (
+                current_sha
+                if any(
+                    sha == current_sha and sha is not None and mature((version, tag, sha))
+                    for version, tag, sha in all_candidates
+                )
+                else None
+            )
+        return ActionResolution(current_version, None, None, current_sha)
     best_version, best_tag, best_sha = max(candidates, key=lambda item: item[0])
     target_tag = best_tag
     # A SHA-pinned write (pinact-style) wants the exact tag/commit, not the
@@ -148,7 +173,7 @@ def fetch_github_action_info(
         if len(parts) >= 3:
             desired_parts.append(str(best_version.micro))
         desired = "v" + ".".join(desired_parts)
-        if desired in known_tags:
+        if desired in known_tags and (not maturity_period or known_tags[desired] == best_sha):
             target_tag = desired
             best_sha = known_tags[desired] or best_sha
     return ActionResolution(
@@ -202,7 +227,7 @@ def _release_dates(repo: str, *, timeout: float, retries: int) -> dict[str, floa
     for item in data:
         if not isinstance(item, dict) or not isinstance(item.get("tag_name"), str):
             continue
-        published = item.get("published_at") or item.get("created_at")
+        published = item.get("published_at")
         if not isinstance(published, str):
             continue
         try:
