@@ -14,10 +14,13 @@ from urllib.error import URLError
 
 import msgspec
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
+from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
 
 from taze import __version__
+from taze.io.cache import get_metadata
 from taze.registries.http import retry_delay
+from taze.versioning import caret_range, tilde_range
 
 
 _USER_AGENT = f"taze/{__version__} (https://github.com/keksiqc/taze)"
@@ -80,13 +83,10 @@ def fetch_pypi_info(
     need a persistent cache can load/save it around a scan, while direct use
     remains deterministic and easy to test.
     """
-    data = None if force else _cached(cache, package)
-    if data is None:
-        data = _request(package, timeout=timeout, retries=max(0, retries))
-        if data is None:
-            return PypiResolution(None, None, None)
-        if cache is not None:
-            cache[package] = data
+    package = canonicalize_name(package)
+    data = get_metadata(
+        cache, package, lambda: _request(package, timeout=timeout, retries=max(0, retries)), force=force
+    )
 
     if not isinstance(data, dict):
         return PypiResolution(None, None, None)
@@ -104,36 +104,10 @@ def fetch_pypi_info(
     current = _as_version(current_version)
     python = python_version or _running_python()
 
-    # The registry's ``info.version`` is sufficient only when no policy needs
-    # to inspect release history. Range- and mode-aware resolution scans all
-    # non-yanked releases instead.
-    if (
-        not specifier
-        and not maturity_period
-        and not excluded
-        and not included
-        and mode in ("major", "latest")
-        and not pre
-        and info_version
-        and _python_compatible(releases.get(info_version, []), info.get("requires_python"), python=python)
-    ):
-        try:
-            version = Version(info_version)
-            if (
-                not version.is_prerelease
-                and not version.is_devrelease
-                and (not current_version or _within_mode(version, _as_version(current_version), mode))
-                and (current is None or version > current)
-            ):
-                return PypiResolution(str(version), _upload_date(releases, info_version), current_date)
-        except InvalidVersion:
-            pass
-
     best: Version | None = None
+    best_key: str | None = None
     for version_string, files in releases.items():
         if not isinstance(version_string, str) or not isinstance(files, list) or not files:
-            continue
-        if all(isinstance(file, dict) and file.get("yanked") for file in files):
             continue
         try:
             version = Version(version_string)
@@ -141,9 +115,18 @@ def fetch_pypi_info(
             continue
         if not pre and (version.is_prerelease or version.is_devrelease):
             continue
-        if not _python_compatible(
-            files, info.get("requires_python") if version_string == info_version else None, python=python
-        ):
+        eligible_files = [
+            file
+            for file in files
+            if isinstance(file, dict)
+            and not file.get("yanked")
+            and _python_requirement_compatible(
+                file.get("requires_python")
+                or (info.get("requires_python") if version_string == info_version else None),
+                python,
+            )
+        ]
+        if not eligible_files:
             continue
         if included and not _version_in_ranges(version, included):
             continue
@@ -152,7 +135,7 @@ def fetch_pypi_info(
         if (
             maturity_period
             and not _version_in_ranges(version, maturity_excluded)
-            and not _is_mature(files, maturity_period)
+            and not _is_mature(eligible_files, maturity_period)
         ):
             continue
         if specifier and not specifier.contains(version, prereleases=pre):
@@ -161,18 +144,12 @@ def fetch_pypi_info(
             continue
         if best is None or version > best:
             best = version
+            best_key = version_string
 
     if best is None:
         return PypiResolution(current_version, current_date, current_date if current_version else None)
     best_string = str(best)
-    return PypiResolution(best_string, _upload_date(releases, best_string), current_date)
-
-
-def _cached(cache: MutableMapping[str, dict] | None, package: str) -> dict | None:
-    if cache is None:
-        return None
-    data = cache.get(package)
-    return data if isinstance(data, dict) else None
+    return PypiResolution(best_string, _upload_date(releases, best_key), current_date)
 
 
 def _request(package: str, *, timeout: float, retries: int) -> dict | None:
@@ -240,9 +217,9 @@ def normalise_version_ranges(ranges: tuple[str, ...] | list[str]) -> tuple[Speci
 def _normalise_range(value: str) -> str | None:
     value = value.strip()
     if value.startswith("^"):
-        return _caret_range(value[1:])
+        return caret_range(value[1:])
     if value.startswith("~") and not value.startswith("~="):
-        return _tilde_range(value[1:])
+        return tilde_range(value[1:])
     if re.fullmatch(r"v?\d+(?:\.\d+){0,2}", value):
         parts = value.lstrip("v").split(".")
         if len(parts) == 1:
@@ -251,28 +228,6 @@ def _normalise_range(value: str) -> str | None:
             return f">={value.lstrip('v')},<{parts[0]}.{int(parts[1]) + 1}"
         return f"=={value.lstrip('v')}"
     return value
-
-
-def _caret_range(value: str) -> str | None:
-    try:
-        base = Version(value)
-    except InvalidVersion:
-        return None
-    if base.major:
-        upper = f"{base.major + 1}.0"
-    elif base.minor:
-        upper = f"0.{base.minor + 1}"
-    else:
-        upper = f"0.0.{base.micro + 1}"
-    return f">={base},<{upper}"
-
-
-def _tilde_range(value: str) -> str | None:
-    try:
-        base = Version(value)
-    except InvalidVersion:
-        return None
-    return f">={base},<{base.major}.{base.minor + 1}"
 
 
 def _version_in_ranges(version: Version, ranges: tuple[SpecifierSet, ...]) -> bool:
@@ -300,30 +255,13 @@ def minimum_python(requirement: str | None) -> Version | None:
         if spec.operator not in (">=", ">", "~=", "==", "==="):
             continue
         try:
-            candidates.append(Version(spec.version.rstrip("*").rstrip(".")))
+            candidate = Version(spec.version.rstrip("*").rstrip("."))
+            if spec.operator == ">":
+                candidate = Version(f"{candidate.major}.{candidate.minor}.{candidate.micro + 1}")
+            candidates.append(candidate)
         except InvalidVersion:
             continue
-    return min(candidates, default=None)
-
-
-def _python_compatible(files: object, fallback: object = None, *, python: Version | None = None) -> bool:
-    """Reject releases that cannot run on the Python the project targets."""
-    current = python or _running_python()
-    if not isinstance(files, list):
-        return _python_requirement_compatible(fallback, current)
-    requirements: list[str] = []
-    unconstrained = False
-    for file in files:
-        if not isinstance(file, dict):
-            continue
-        requirement = file.get("requires_python")
-        if not requirement:
-            unconstrained = True
-        elif isinstance(requirement, str):
-            requirements.append(requirement)
-    if not requirements:
-        return _python_requirement_compatible(fallback, current) if fallback else True
-    return unconstrained or any(_python_requirement_compatible(requirement, current) for requirement in requirements)
+    return max(candidates, default=None)
 
 
 def _python_requirement_compatible(requirement: object, current: Version | None = None) -> bool:
@@ -333,7 +271,7 @@ def _python_requirement_compatible(requirement: object, current: Version | None 
         version = current or _running_python()
         return SpecifierSet(requirement).contains(version, prereleases=True)
     except InvalidSpecifier:
-        return True
+        return False
 
 
 def _as_version(value: str | None) -> Version | None:
@@ -360,11 +298,11 @@ def _is_mature(files: list[dict], period: int, *, today: date | None = None) -> 
     """Whether a release has been available for at least ``period`` days."""
     if period <= 0:
         return True
-    published = _upload_date({"release": files}, "release")
-    if not published:
+    published = [_upload_date({"release": [file]}, "release") for file in files]
+    if not published or any(value is None for value in published):
         return False
     try:
-        released = date.fromisoformat(published)
+        released = max(date.fromisoformat(value) for value in published if value is not None)
     except ValueError:
         return False
     return ((today or datetime.now(tz=UTC).date()) - released).days >= period

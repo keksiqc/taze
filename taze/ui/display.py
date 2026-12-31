@@ -15,7 +15,7 @@ from rich.padding import Padding
 from rich.table import Table
 from rich.text import Text
 
-from taze.models import BUMP_COLOR, BUMP_ORDER, DepInfo, calc_bump
+from taze.models import BUMP_COLOR, BUMP_ORDER, DependencyDeclaration, DepInfo, calc_bump
 
 
 console = Console()
@@ -240,10 +240,12 @@ def render_json(
     *,
     mode: str = "major",
     show_up_to_date: bool = False,
+    targets: dict[str, dict[DependencyDeclaration, str]] | None = None,
 ) -> None:
     """Print agent-friendly JSON, hiding unchanged entries unless requested."""
     output: dict = {}
     for file_label, groups in resolved.items():
+        file_targets = (targets or {}).get(file_label, {})
         output[file_label] = {}
         for group_label, infos in groups.items():
             output[file_label][group_label] = [
@@ -259,9 +261,10 @@ def render_json(
                     "release_date": i.release_date,
                     "current_release_date": i.current_release_date,
                     "error": i.fetch_error,
+                    "planned_target": file_targets.get(i.declaration),
                 }
                 for i in infos
-                if show_up_to_date or i.is_shown(mode) or i.fetch_error
+                if show_up_to_date or i.is_shown(mode) or i.fetch_error or i.declaration in file_targets
             ]
     console.print_json(data=output)
 

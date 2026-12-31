@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 import tomllib
 from pathlib import Path
 
@@ -36,3 +37,50 @@ def _uses_tool(project_dir: Path, tool: str) -> bool:
         return isinstance(tools, dict) and tool in tools
     except (OSError, tomllib.TOMLDecodeError, TypeError):
         return False
+
+
+def _workspace_root(directory: Path, root: Path) -> Path:
+    """Use the enclosing declared uv workspace for its members, not every ancestor."""
+    for parent in (directory, *directory.parents):
+        if not parent.is_relative_to(root):
+            break
+        try:
+            data = tomllib.loads((parent / "pyproject.toml").read_text(encoding="utf-8"))
+            workspace = data.get("tool", {}).get("uv", {}).get("workspace", {})
+        except (OSError, ValueError, AttributeError):
+            continue
+        if not isinstance(workspace, dict) or not workspace:
+            continue
+        rel = directory.relative_to(parent).as_posix()
+        if parent == directory or (
+            any(fnmatch.fnmatchcase(rel, pattern) for pattern in workspace.get("members", []))
+            and not any(fnmatch.fnmatchcase(rel, pattern) for pattern in workspace.get("exclude", []))
+        ):
+            return parent
+    return directory
+
+
+def install_commands(paths: tuple[Path, ...], root: Path) -> list[tuple[Path, list[str]]]:
+    projects: dict[Path, list[Path]] = {}
+    for path in paths:
+        directory = next(
+            (
+                parent
+                for parent in path.parents
+                if parent.is_relative_to(root) and (parent / "pyproject.toml").is_file()
+            ),
+            path.parent,
+        )
+        directory = _workspace_root(directory, root)
+        projects.setdefault(directory, []).append(path)
+    commands: list[tuple[Path, list[str]]] = []
+    for directory, files in projects.items():
+        if not (directory / "pyproject.toml").is_file():
+            requirements = [path for path in files if path.name.startswith("requirements")]
+            if requirements:
+                commands.append(
+                    (directory, ["uv", "pip", "install", *(arg for path in requirements for arg in ("-r", path.name))])
+                )
+                continue
+        commands.append((directory, install_command(directory)))
+    return commands

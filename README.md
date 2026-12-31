@@ -97,14 +97,15 @@ taze -l
 # Sort by largest update first
 taze --sort diff-desc
 
-# Machine-readable JSON output
-taze --json
+# Guaranteed read-only project preview (even when configuration enables writes)
+taze --dry-run --json
 ```
 
 ### Options
 
 ```text
   -w, --write              Write updates back to file
+      --dry-run            Override all project-file writes and installations
   -i, --install            Install after writing (implies -w)
   -u, --update             Alias for --install
   -I, --interactive        Choose which packages to update interactively
@@ -138,7 +139,7 @@ taze --json
       --github-actions-style <auto|tag|sha>
                             Preserve or choose action reference style
       --github-actions-pin  Pin GitHub Actions to their commit SHA even if
-                            already up to date (implies sha style)
+                            already up to date (implies sha style, actions only)
 ```
 
 ---
@@ -215,15 +216,34 @@ setuptools = "ignore"
 at `$XDG_CACHE_HOME/taze/pypi.json` (or `~/.cache/taze/pypi.json`) for 30 minutes;
 `--force` bypasses it.
 
+Updates are planned before any file is modified. A proposed version that cannot
+satisfy the rewritten requirement is reported but not written; upper bounds
+are never silently removed. TOML changes target the exact dependency rather than
+matching arbitrary text, preserving comments and line endings. Platform markers
+are retained and examined regardless of the host operating system.
+
+Taze queries public PyPI only. Direct URLs and explicit uv/Poetry sources are
+skipped. When a known configuration or requirements file specifies a non-PyPI
+default or non-explicit registry, the affected Python declarations are skipped
+rather than guessed against PyPI. Private registries are not supported.
+
 GitHub Actions use the GitHub REST API. Set `GITHUB_TOKEN` or `GH_TOKEN` to avoid
 unauthenticated API limits. Branch refs, local actions, Docker actions, and
-non-`v` tags are left untouched.
+non-`v` tags are left untouched. With a maturity period configured, releases with
+unknown publication dates are not eligible for an update. `github_actions_pin`
+writes Actions only; use `--write` to also write Python dependencies.
 
 ## Installation
 
 `taze -i` writes updates, then chooses an installer from the project metadata:
 `uv sync`, `poetry install`, `pdm install`, or `pixi install`. `-u` is an alias for
-`-i`.
+`-i`. Recursive installation runs once per affected project or uv workspace.
+
+JSON changes only the output format: `--json --install` still installs after
+writing. JSON includes `planned_target` for each dependency, or `null` when no
+safe edit was planned. Use `--dry-run` to suppress project-file writes and
+installation regardless of configuration or other flags. The metadata cache
+can still be refreshed during a dry run.
 
 ---
 

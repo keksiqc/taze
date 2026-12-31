@@ -1,116 +1,128 @@
-"""Write dependency updates while preserving source formatting."""
+"""Plan dependency updates while preserving source formatting."""
 
 from __future__ import annotations
 
 import re
-from typing import TYPE_CHECKING
+import tomllib
+from pathlib import Path
+from typing import Any
+
+import tomlkit
+from packaging.requirements import InvalidRequirement, Requirement
+from tomlkit.items import String
+
+from taze.io.edits import Change, FileEdit
+from taze.io.parsers import _poetry_requirement, parse_pyproject_entries
+from taze.models import DepInfo
 
 
-if TYPE_CHECKING:
-    from pathlib import Path
-
-    from taze.models import DepInfo
+def plan_pyproject_updates(path: Path, all_infos: dict[str, list[DepInfo]], *, mode: str = "major") -> FileEdit:
+    """Replace only the parsed location, keeping the original TOML trivia."""
+    before = path.read_bytes()
+    document = tomlkit.parse(before.decode("utf-8"))
+    changes: list[Change] = []
+    entries = parse_pyproject_entries(path)
+    for label, infos in all_infos.items():
+        for info in infos:
+            if not info.is_outdated or not info.is_shown(mode) or not info.latest:
+                continue
+            location = info.toml_path
+            if not location:
+                # Callers constructing DepInfo manually have no source index.
+                # Only accept an unambiguous match in the declared group.
+                matches = [metadata.get("toml_path", ()) for raw, metadata in entries.get(label, []) if raw == info.raw]
+                if len(matches) != 1:
+                    continue
+                location = matches[0]
+            if not location:
+                continue
+            parent: Any = document
+            try:
+                for key in location[:-1]:
+                    parent = parent[key]
+                key = location[-1]
+                old = parent[key]
+            except (IndexError, KeyError, TypeError):
+                continue
+            expected = info.toml_value if info.toml_value is not None else info.raw
+            if not isinstance(old, String) or str(old) != expected:
+                continue
+            updated = _updated_toml_value(info) if info.toml_value is not None else info.updated_raw()
+            if updated == expected:
+                continue
+            # Use the original string type (literal/basic, single/multiline).
+            replacement = String.from_raw(updated, type_=old.type)
+            parent[key] = replacement
+            changes.append(Change(info.declaration, updated))
+    after = tomlkit.dumps(document).encode("utf-8") if changes else before
+    if changes:
+        tomllib.loads(after.decode("utf-8"))
+    return FileEdit(path, before, after, tuple(changes))
 
 
 def write_pyproject_updates(path: Path, all_infos: dict[str, list[DepInfo]], *, mode: str = "major") -> int:
-    """Replace outdated dependency strings while preserving TOML formatting."""
-    content = path.read_text(encoding="utf-8")
-    count = 0
-
-    for infos in all_infos.values():
-        for info in infos:
-            if not info.is_shown(mode) or not info.latest:
-                continue
-            if info.toml_section and info.toml_key and info.toml_value is not None:
-                new_value = _updated_toml_value(info)
-                if new_value != info.toml_value:
-                    new_content = _replace_toml_value(
-                        content, info.toml_section, info.toml_key, info.toml_value, new_value
-                    )
-                    if new_content != content:
-                        content = new_content
-                        count += 1
-                continue
-            new_raw = info.updated_raw()
-            if new_raw == info.raw:
-                continue
-            # Replace one occurrence per parsed dependency. This handles the
-            # same requirement appearing in two groups without overcounting.
-            for quote in ('"', "'"):
-                pattern = re.compile(rf"{re.escape(quote + info.raw + quote)}")
-                new_content, changed = pattern.subn(f"{quote}{new_raw}{quote}", content, count=1)
-                if changed:
-                    content = new_content
-                    count += 1
-                    break
-
-    if count:
-        path.write_text(content, encoding="utf-8")
-    return count
+    edit = plan_pyproject_updates(path, all_infos, mode=mode)
+    edit.apply()
+    return edit.count
 
 
 def _updated_toml_value(info: DepInfo) -> str:
-    """Update a Poetry value and retain its ``^``/``~`` style."""
+    """Retain Poetry's constraint syntax and verify it admits the selected version."""
     original = info.toml_value or ""
-    prefix = original[:1] if original[:1] in "^~" else ""
-    parts = info.latest.split(".") if info.latest else []
+    if not info.latest:
+        return original
+    prefix = original[:1] if original[:1] in "^~" and not original.startswith("~=") else ""
+    parts = info.latest.split(".")
     count = len(re.findall(r"\d+", original))
     if prefix:
-        return prefix + ".".join(parts[: max(1, min(count, len(parts)))])
-    if re.fullmatch(r"v?\d+(?:\.\d+){0,2}", original):
-        return ".".join(parts[: max(1, min(count, len(parts)))])
-    return info.updated_raw().split(info.name, 1)[-1].lstrip()
+        candidate = prefix + ".".join(parts[: max(1, min(count, len(parts)))])
+    elif re.fullmatch(r"v?\d+(?:\.\d+){0,2}", original):
+        # A plain Poetry version is an exact pin, so do not truncate.
+        candidate = info.latest
+    else:
+        updated = info.updated_raw()
+        if updated == info.raw:
+            return original
+        candidate = updated[len(info.toml_key or info.name) :].lstrip()
+    converted = _poetry_requirement(info.toml_key or info.name, candidate)
+    if not converted:
+        return original
+    try:
+        if Requirement(converted[0]).specifier.contains(info.latest, prereleases=True):
+            return candidate
+    except InvalidRequirement:
+        pass
+    return original
 
 
-def _replace_toml_value(content: str, section: str, key: str, old: str, new: str) -> str:
-    section_pattern = re.escape(section)
-    key_pattern = rf"(?:{re.escape(key)}|['\"]{re.escape(key)}['\"])"
-    pattern = re.compile(
-        rf"(?ms)(^\[{section_pattern}\]\s*$.*?)(?=^\[|\Z)",
-    )
-    match = pattern.search(content)
-    if not match:
-        return content
-    block = match.group(1)
-    value_pattern = re.compile(rf"(^\s*{key_pattern}\s*=\s*)(?P<quote>['\"]){re.escape(old)}(?P=quote)", re.MULTILINE)
-    updated, count = value_pattern.subn(
-        lambda item: f"{item.group(1)}{item.group('quote')}{new}{item.group('quote')}", block, count=1
-    )
-    if not count:
-        inline_pattern = re.compile(
-            rf"(^\s*{key_pattern}\s*=\s*\{{[^\n]*?version\s*=\s*)(?P<quote>['\"]){re.escape(old)}(?P=quote)",
-            re.MULTILINE,
-        )
-        updated, count = inline_pattern.subn(
-            lambda item: f"{item.group(1)}{item.group('quote')}{new}{item.group('quote')}", block, count=1
-        )
-    return content[: match.start(1)] + updated + content[match.end(1) :] if count else content
-
-
-def write_requirements_updates(path: Path, infos: list[DepInfo], *, mode: str = "major") -> int:
-    """Update version specs in a requirements.txt file. Returns number of changes."""
-    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
-    count = 0
-
+def plan_requirements_updates(path: Path, infos: list[DepInfo], *, mode: str = "major") -> FileEdit:
+    before = path.read_bytes()
+    lines = before.decode("utf-8").splitlines(keepends=True)
+    changes: list[Change] = []
     for info in infos:
-        if not info.is_shown(mode) or info.line_number is None:
+        if not info.is_outdated or not info.is_shown(mode) or info.line_number is None:
             continue
         new_raw = info.updated_raw()
         if new_raw == info.raw:
             continue
         idx = info.line_number - 1
-        if idx < 0 or idx >= len(lines):
+        if not 0 <= idx < len(lines):
             continue
         old_line = lines[idx]
-        # Preserve indentation, trailing comment and line ending.
         body = old_line.rstrip("\n\r")
         prefix = body[: len(body) - len(body.lstrip())]
         tail = re.search(r"(\s+#.*)$", body)
         comment = tail.group(1) if tail else ""
+        old_raw = body[len(prefix) : tail.start() if tail else len(body)].rstrip()
+        if old_raw != info.raw:
+            continue
         ending = old_line[len(body) :]
         lines[idx] = prefix + new_raw + comment + ending
-        count += 1
+        changes.append(Change(info.declaration, new_raw))
+    return FileEdit(path, before, "".join(lines).encode("utf-8"), tuple(changes))
 
-    if count:
-        path.write_text("".join(lines), encoding="utf-8")
-    return count
+
+def write_requirements_updates(path: Path, infos: list[DepInfo], *, mode: str = "major") -> int:
+    edit = plan_requirements_updates(path, infos, mode=mode)
+    edit.apply()
+    return edit.count

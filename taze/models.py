@@ -47,7 +47,7 @@ def calc_bump(current: str | None, latest: str | None) -> str:
         return "?"
     if la <= c:
         return "same"
-    if la.major > c.major:
+    if la.epoch > c.epoch or la.major > c.major:
         return "major"
     if la.minor > c.minor:
         return "minor"
@@ -57,6 +57,19 @@ def calc_bump(current: str | None, latest: str | None) -> str:
 def bump_allowed(bump: str, mode: str) -> bool:
     """Return True if this bump level should be shown/updated in the given mode."""
     return 0 < BUMP_ORDER.get(bump, -1) <= MODE_CEILING.get(mode, 3)
+
+
+@dataclass(frozen=True)
+class DependencyDeclaration:
+    """Immutable source identity used by update plans, independent of resolution."""
+
+    raw: str
+    name: str
+    source: str
+    current: str | None
+    operator: str | None
+    line_number: int | None = None
+    toml_path: tuple[str | int, ...] = ()
 
 
 @dataclass
@@ -75,6 +88,7 @@ class DepInfo:
     fetch_error: bool = False
     effective_mode: str | None = None
     source: str = "dependencies"
+    toml_path: tuple[str | int, ...] = ()
     toml_section: str | None = None
     toml_key: str | None = None
     toml_value: str | None = None
@@ -84,6 +98,12 @@ class DepInfo:
     action_sha: str | None = None
     action_target_sha: str | None = None
     available_versions: tuple[str, ...] = ()
+
+    @property
+    def declaration(self) -> DependencyDeclaration:
+        return DependencyDeclaration(
+            self.raw, self.name, self.source, self.current, self.operator, self.line_number, self.toml_path
+        )
 
     @property
     def current_spec(self) -> str:
@@ -154,4 +174,12 @@ class DepInfo:
         pattern = re.compile(
             rf"(?P<operator>{re.escape(self.operator)})(?P<gap>\s*){re.escape(self.current)}(?![A-Za-z0-9_.!-])"
         )
-        return pattern.sub(lambda m: f"{self.write_operator}{m.group('gap')}{version}", self.raw, count=1)
+        updated = pattern.sub(lambda m: f"{self.write_operator}{m.group('gap')}{version}", self.raw, count=1)
+        # A bump must leave a satisfiable declaration that actually admits
+        # the selected version; never silently remove an authored upper bound.
+        try:
+            if Requirement(updated).specifier.contains(self.latest, prereleases=True):
+                return updated
+        except (InvalidRequirement, InvalidVersion):
+            pass
+        return self.raw

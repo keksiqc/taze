@@ -12,8 +12,8 @@ uv_venv_auto = "create|source"
 
 [hooks]
 enter = [
-  "uv sync",
-  "uv run prek install",
+  "uv sync --locked",
+  "uv run --locked prek install",
   "uvx library-skills -s typer -y",
 ]
 
@@ -36,24 +36,24 @@ run = [
 [tasks.test]
 description = "Run tests"
 run = [
-  "uv run --python=3.11 pytest",
-  "uv run --python=3.12 pytest",
-  "uv run --python=3.13 pytest",
-  "uv run --python=3.14 pytest",
-  "uv run --python=3.15 pytest",
+  "uv run --locked --python=3.11 pytest",
+  "uv run --locked --python=3.12 pytest",
+  "uv run --locked --python=3.13 pytest",
+  "uv run --locked --python=3.14 pytest",
+  "uv run --locked --python=3.15 pytest",
 ]
 
 [tasks.coverage]
 description = "Run tests and generate coverage report"
 run = [
-  "uv run --python=3.11 coverage run -m pytest",
-  "uv run --python=3.12 coverage run -m pytest",
-  "uv run --python=3.13 coverage run -m pytest",
-  "uv run --python=3.14 coverage run -m pytest",
-  "uv run --python=3.15 coverage run -m pytest",
-  "uv run coverage combine",
-  "uv run coverage report",
-  "uv run coverage html",
+  "uv run --locked --python=3.11 coverage run -m pytest",
+  "uv run --locked --python=3.12 coverage run -m pytest",
+  "uv run --locked --python=3.13 coverage run -m pytest",
+  "uv run --locked --python=3.14 coverage run -m pytest",
+  "uv run --locked --python=3.15 coverage run -m pytest",
+  "uv run --locked coverage combine",
+  "uv run --locked coverage report",
+  "uv run --locked coverage html",
 ]
 
 [tasks.prek]

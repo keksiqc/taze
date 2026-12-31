@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import re
 import tomllib
-from typing import TYPE_CHECKING
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, TypedDict
 
-from packaging.markers import UndefinedEnvironmentName
 from packaging.requirements import InvalidRequirement, Requirement
+from packaging.utils import canonicalize_name
+from packaging.version import InvalidVersion, Version
 
 from taze.models import DepInfo
+from taze.versioning import caret_range, normalize_name, tilde_range
 
 
 if TYPE_CHECKING:
@@ -21,6 +25,7 @@ def parse_dep_string(
     *,
     line_number: int | None = None,
     source: str = "dependencies",
+    toml_path: tuple[str | int, ...] = (),
     toml_section: str | None = None,
     toml_key: str | None = None,
     toml_value: str | None = None,
@@ -40,25 +45,21 @@ def parse_dep_string(
 
     if req.url:
         return None
-    if req.marker and "extra" not in str(req.marker):
-        try:
-            if not req.marker.evaluate():
-                return None
-        except UndefinedEnvironmentName:
-            pass
-
-    name = req.name.lower().replace("_", "-")
+    # A manifest describes all target environments, not just the host
+    # running taze. Preserve markers and inspect platform-specific entries.
+    name = canonicalize_name(req.name)
     specs = list(req.specifier)
     current: str | None = None
     operator: str | None = None
 
     for op in ("===", "==", ">=", "~=", ">"):
-        for spec in specs:
-            if spec.operator == op:
-                current = spec.version
-                operator = op
-                break
-        if current:
+        matches = [spec.version for spec in specs if spec.operator == op]
+        if matches:
+            try:
+                current = max(matches, key=Version)
+            except InvalidVersion:
+                current = matches[0]
+            operator = op
             break
 
     return DepInfo(
@@ -68,77 +69,75 @@ def parse_dep_string(
         operator=operator,
         line_number=line_number,
         source=source,
+        toml_path=toml_path,
         toml_section=toml_section,
         toml_key=toml_key,
         toml_value=toml_value,
     )
 
 
-def _as_strings(value: object) -> list[str]:
-    return [item for item in value if isinstance(item, str)] if isinstance(value, list) else []
+class EntryMetadata(TypedDict, total=False):
+    toml_path: tuple[str | int, ...]
+    toml_section: str
+    toml_key: str
+    toml_value: str
+
+
+def _array_entries(value: object, path: tuple[str, ...]) -> list[tuple[str, EntryMetadata]]:
+    if not isinstance(value, list):
+        return []
+    return [(item, {"toml_path": (*path, index)}) for index, item in enumerate(value) if isinstance(item, str)]
 
 
 def _poetry_requirement(name: str, value: object) -> tuple[str, str] | None:
     """Turn a simple Poetry constraint into a PEP 508 requirement."""
     if isinstance(value, dict):
+        if any(key in value for key in ("git", "path", "url", "source")):
+            return None
         value = value.get("version")
     if not isinstance(value, str) or not value or value in {"*", "latest"}:
         return None
     constraint = value.strip()
     if constraint.startswith("^"):
-        lower = constraint[1:]
-        try:
-            version = lower.split(".")
-            major, minor = int(version[0]), int(version[1]) if len(version) > 1 else 0
-            if major:
-                upper = f"{major + 1}.0"
-            elif minor:
-                upper = f"0.{minor + 1}"
-            else:
-                upper = f"0.0.{int(version[2]) + 1 if len(version) > 2 else 1}"
-            constraint = f">={lower},<{upper}"
-        except (IndexError, ValueError):
+        converted = caret_range(constraint[1:])
+        if converted is None:
             return None
+        constraint = converted
     elif constraint.startswith("~") and not constraint.startswith("~="):
-        lower = constraint[1:]
-        parts = lower.split(".")
-        try:
-            if len(parts) == 1:
-                upper = f"{int(parts[0]) + 1}.0"
-            else:
-                upper = f"{int(parts[0])}.{int(parts[1]) + 1}"
-            constraint = f">={lower},<{upper}"
-        except (IndexError, ValueError):
+        converted = tilde_range(constraint[1:])
+        if converted is None:
             return None
+        constraint = converted
     elif re.fullmatch(r"v?\d+(?:\.\d+){0,2}", constraint):
         constraint = f"=={constraint.lstrip('v')}"
     return f"{name}{constraint}", value
 
 
-def parse_pyproject_entries(path: Path) -> dict[str, list[tuple[str, dict[str, str]]]]:
+def parse_pyproject_entries(
+    path: Path, *, data: dict[str, Any] | None = None
+) -> dict[str, list[tuple[str, EntryMetadata]]]:
     """Return dependency groups with raw requirements and optional write metadata."""
-    with open(path, "rb") as f:
-        data = tomllib.load(f)
+    data = read_project_data(path) if data is None else data
 
-    groups: dict[str, list[tuple[str, dict[str, str]]]] = {}
+    groups: dict[str, list[tuple[str, EntryMetadata]]] = {}
     project = data.get("project", {})
     if isinstance(project, dict):
-        deps = _as_strings(project.get("dependencies"))
+        deps = _array_entries(project.get("dependencies"), ("project", "dependencies"))
         if deps:
-            groups["dependencies"] = [(dep, {}) for dep in deps]
+            groups["dependencies"] = deps
         optional = project.get("optional-dependencies", {})
         if isinstance(optional, dict):
             for name, values in optional.items():
-                deps = _as_strings(values)
+                deps = _array_entries(values, ("project", "optional-dependencies", str(name)))
                 if isinstance(name, str) and deps:
-                    groups[f"optional:{name}"] = [(dep, {}) for dep in deps]
+                    groups[f"optional:{name}"] = deps
 
     dependency_groups = data.get("dependency-groups", {})
     if isinstance(dependency_groups, dict):
         for name, values in dependency_groups.items():
-            deps = _as_strings(values)
+            deps = _array_entries(values, ("dependency-groups", str(name)))
             if isinstance(name, str) and deps:
-                groups[f"group:{name}"] = [(dep, {}) for dep in deps]
+                groups[f"group:{name}"] = deps
 
     tool = data.get("tool", {})
     if not isinstance(tool, dict):
@@ -151,16 +150,16 @@ def parse_pyproject_entries(path: Path) -> dict[str, list[tuple[str, dict[str, s
             ("constraint-dependencies", "constraints"),
             ("override-dependencies", "overrides"),
         ):
-            deps = _as_strings(uv.get(key))
+            deps = _array_entries(uv.get(key), ("tool", "uv", key))
             if deps:
-                groups[label] = [(dep, {}) for dep in deps]
+                groups[label] = deps
 
     pdm_dev = tool.get("pdm", {}).get("dev-dependencies", {}) if isinstance(tool.get("pdm"), dict) else {}
     if isinstance(pdm_dev, dict):
         for name, values in pdm_dev.items():
-            deps = _as_strings(values)
+            deps = _array_entries(values, ("tool", "pdm", "dev-dependencies", str(name)))
             if isinstance(name, str) and deps:
-                groups[f"pdm:{name}"] = [(dep, {}) for dep in deps]
+                groups[f"pdm:{name}"] = deps
 
     poetry = tool.get("poetry", {})
     if isinstance(poetry, dict):
@@ -170,14 +169,17 @@ def parse_pyproject_entries(path: Path) -> dict[str, list[tuple[str, dict[str, s
         named = poetry.get("group", {})
         if isinstance(named, dict):
             poetry_groups.extend(
-                (f"poetry:{name}", settings.get("dependencies", {}))
+                (
+                    f"poetry:group:{name}" if name == "dev" and dev else f"poetry:{name}",
+                    settings.get("dependencies", {}),
+                )
                 for name, settings in named.items()
                 if isinstance(settings, dict)
             )
         for label, values in poetry_groups:
             if not isinstance(values, dict):
                 continue
-            entries: list[tuple[str, dict[str, str]]] = []
+            entries: list[tuple[str, EntryMetadata]] = []
             for name, value in values.items():
                 if not isinstance(name, str) or name == "python":
                     continue
@@ -188,7 +190,12 @@ def parse_pyproject_entries(path: Path) -> dict[str, list[tuple[str, dict[str, s
                         (
                             raw,
                             {
-                                "toml_section": _poetry_section(label),
+                                "toml_path": (
+                                    *_poetry_path(label, legacy_dev=bool(dev)),
+                                    name,
+                                    *(("version",) if isinstance(value, dict) else ()),
+                                ),
+                                "toml_section": ".".join(_poetry_path(label, legacy_dev=bool(dev))),
                                 "toml_key": name,
                                 "toml_value": original,
                             },
@@ -202,31 +209,96 @@ def parse_pyproject_entries(path: Path) -> dict[str, list[tuple[str, dict[str, s
     if isinstance(envs, dict):
         for name, settings in envs.items():
             if isinstance(name, str) and isinstance(settings, dict):
-                deps = _as_strings(settings.get("dependencies"))
+                deps = _array_entries(settings.get("dependencies"), ("tool", "hatch", "envs", name, "dependencies"))
                 if deps:
-                    groups[f"hatch:{name}"] = [(dep, {}) for dep in deps]
+                    groups[f"hatch:{name}"] = deps
 
-    return groups
+    policy = source_policy(data)
+    return (
+        {
+            label: [
+                (raw, metadata)
+                for raw, metadata in entries
+                if (info := parse_dep_string(raw)) is None or policy.allows(info.name)
+            ]
+            for label, entries in groups.items()
+        }
+        if not policy.custom_registry
+        else {}
+    )
 
 
-def _poetry_section(label: str) -> str:
+def _poetry_path(label: str, *, legacy_dev: bool) -> tuple[str, ...]:
     if label == "poetry":
-        return "tool.poetry.dependencies"
-    if label == "poetry:dev":
-        return "tool.poetry.dev-dependencies"
-    return f"tool.poetry.group.{label.split(':', 1)[1]}.dependencies"
+        return ("tool", "poetry", "dependencies")
+    if label == "poetry:dev" and legacy_dev:
+        return ("tool", "poetry", "dev-dependencies")
+    name = label.removeprefix("poetry:").removeprefix("group:")
+    return ("tool", "poetry", "group", name, "dependencies")
 
 
-def parse_pyproject_deps(path: Path) -> dict[str, list[DepInfo]]:
+@dataclass(frozen=True)
+class SourcePolicy:
+    excluded: frozenset[str] = frozenset()
+    custom_registry: bool = False
+
+    def allows(self, name: str) -> bool:
+        return not self.custom_registry and name not in self.excluded
+
+
+def _is_pypi(url: object) -> bool:
+    return str(url).rstrip("/") in ("https://pypi.org/simple", "https://pypi.org")
+
+
+def source_policy(data: Mapping[str, Any]) -> SourcePolicy:
+    """Conservatively exclude declarations whose source is not public PyPI."""
+    tool = data.get("tool", {})
+    if not isinstance(tool, dict):
+        return SourcePolicy()
+    uv = tool.get("uv", {})
+    poetry = tool.get("poetry", {})
+    pdm = tool.get("pdm", {})
+    sources = uv.get("sources", {}) if isinstance(uv, dict) else {}
+    excluded = frozenset(canonicalize_name(name) for name in sources) if isinstance(sources, dict) else frozenset()
+    # Non-explicit indexes may serve any package; querying public PyPI
+    # instead would be unsafe, even if PyPI remains a fallback.
+    indexes = uv.get("index", []) if isinstance(uv, dict) else []
+    custom = isinstance(indexes, list) and any(
+        isinstance(index, dict) and not index.get("explicit") and not _is_pypi(index.get("url")) for index in indexes
+    )
+    if isinstance(uv, dict):
+        for key in ("index-url", "default-index", "extra-index-url", "find-links", "no-index"):
+            value = uv.get(key)
+            if value and not _is_pypi(value):
+                custom = True
+    if isinstance(poetry, dict):
+        custom |= any(
+            isinstance(index, dict)
+            and index.get("priority") != "explicit"
+            and not (index.get("name", "").lower() == "pypi" or _is_pypi(index.get("url")))
+            for index in poetry.get("source", [])
+        )
+    if isinstance(pdm, dict):
+        custom |= any(isinstance(index, dict) and not _is_pypi(index.get("url")) for index in pdm.get("source", []))
+    return SourcePolicy(excluded, custom)
+
+
+def read_project_data(path: Path) -> dict[str, Any]:
+    with path.open("rb") as file:
+        return tomllib.load(file)
+
+
+def parse_pyproject_deps(path: Path, *, data: dict[str, Any] | None = None) -> dict[str, list[DepInfo]]:
     """Return group_label → parsed dependencies from all recognised sections."""
     groups: dict[str, list[DepInfo]] = {}
-    for label, entries in parse_pyproject_entries(path).items():
+    for label, entries in parse_pyproject_entries(path, data=data).items():
         groups[label] = [
             info
             for raw, metadata in entries
             if (
                 info := parse_dep_string(
                     raw,
+                    toml_path=metadata.get("toml_path", ()),
                     toml_section=metadata.get("toml_section"),
                     toml_key=metadata.get("toml_key"),
                     toml_value=metadata.get("toml_value"),
@@ -240,6 +312,14 @@ def parse_pyproject_deps(path: Path) -> dict[str, list[DepInfo]]:
 def parse_requirements(path: Path) -> list[DepInfo]:
     """Parse a ``requirements*.txt`` file, remembering each dependency's line number."""
     lines = path.read_text(encoding="utf-8").splitlines()
+    for line in lines:
+        stripped = line.strip()
+        if re.match(r"^(?:--no-index|--find-links|-f)(?:[=\s]|$)", stripped):
+            return []
+        if (match := re.match(r"^(?:--(?:extra-)?index-url|-i)(?:[=\s]+)(\S+)", stripped)) and not _is_pypi(
+            match.group(1)
+        ):
+            return []
     return [
         info
         for line_number, line in enumerate(lines, 1)
@@ -247,10 +327,9 @@ def parse_requirements(path: Path) -> list[DepInfo]:
     ]
 
 
-def parse_project_name(path: Path) -> str | None:
+def parse_project_name(path: Path, *, data: dict[str, Any] | None = None) -> str | None:
     """Return a normalised PEP 621 project name, when one is declared."""
-    with open(path, "rb") as f:
-        data = tomllib.load(f)
+    data = read_project_data(path) if data is None else data
     project = data.get("project", {})
     name = project.get("name") if isinstance(project, dict) else None
     if not isinstance(name, str) or not name:
@@ -258,13 +337,12 @@ def parse_project_name(path: Path) -> str | None:
         name = poetry.get("name") if isinstance(poetry, dict) else None
     if not isinstance(name, str) or not name:
         return None
-    return name.lower().replace("_", "-")
+    return canonicalize_name(name)
 
 
-def parse_requires_python(path: Path) -> str | None:
+def parse_requires_python(path: Path, *, data: dict[str, Any] | None = None) -> str | None:
     """Return the project's ``requires-python`` specifier (PEP 621 or Poetry), if declared."""
-    with open(path, "rb") as f:
-        data = tomllib.load(f)
+    data = read_project_data(path) if data is None else data
     project = data.get("project", {})
     value = project.get("requires-python") if isinstance(project, dict) else None
     if not isinstance(value, str) or not value:
@@ -299,7 +377,7 @@ def build_name_filter(pattern: str) -> re.Pattern[str] | None:
                 if "i" in suffix:
                     flags |= re.IGNORECASE
                 continue
-        normalised = part.lower().replace("_", "-")
+        normalised = normalize_name(part)
         escaped = re.escape(normalised).replace(r"\*", ".*?")
         alternatives.append(f"(?=^{escaped}$)")
     return re.compile(r"^(?:" + "|".join(alternatives) + r").*$", flags)
