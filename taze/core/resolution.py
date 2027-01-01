@@ -15,7 +15,7 @@ from taze.config import package_mode_for
 from taze.io.parsers import parse_selectors, selector_ranges
 from taze.models import PRE_RELEASE_MODES, DepInfo, calc_bump
 from taze.registries.github import fetch_github_action_info
-from taze.registries.pypi import PypiResolution, fetch_pypi_info
+from taze.registries.pypi import PypiResolution, conditional_python_target, fetch_pypi_info
 
 
 if TYPE_CHECKING:
@@ -162,10 +162,23 @@ def resolve_deps(
     *,
     cache: Cache | None = None,
     python_version: Version | None = None,
+    python_requirement: str | None = None,
     on_progress: Callable[[int], None] | None = None,
 ) -> list[DepInfo]:
     """Filter ``infos`` by the policy, then fetch registry metadata for the rest concurrently."""
-    selected = [info for info in infos if policy.wants(info)]
+    selected: list[DepInfo] = []
+    targets: dict[int, Version | None] = {}
+    for info in infos:
+        if not policy.wants(info):
+            continue
+        allowed, target = (
+            (True, python_version)
+            if info.source == "github-actions"
+            else conditional_python_target(info.raw, python_version, python_requirement)
+        )
+        if allowed:
+            selected.append(info)
+            targets[id(info)] = target
     if on_progress is not None and len(selected) < len(infos):
         on_progress(len(infos) - len(selected))
     if not selected:
@@ -173,7 +186,7 @@ def resolve_deps(
 
     with ThreadPoolExecutor(max_workers=max(1, policy.concurrency)) as pool:
         futures = {
-            pool.submit(_fetch_resolution, info, policy, cache=cache, python_version=python_version): info
+            pool.submit(_fetch_resolution, info, policy, cache=cache, python_version=targets[id(info)]): info
             for info in selected
         }
         for future in as_completed(futures):

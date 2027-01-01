@@ -14,6 +14,7 @@ from tomlkit.items import String
 from taze.io.edits import Change, FileEdit
 from taze.io.parsers import _poetry_requirement, parse_pyproject_entries
 from taze.models import DepInfo
+from taze.versioning import is_bare_version
 
 
 def plan_pyproject_updates(path: Path, all_infos: dict[str, list[DepInfo]], *, mode: str = "major") -> FileEdit:
@@ -76,7 +77,7 @@ def _updated_toml_value(info: DepInfo) -> str:
     count = len(re.findall(r"\d+", original))
     if prefix:
         candidate = prefix + ".".join(parts[: max(1, min(count, len(parts)))])
-    elif re.fullmatch(r"v?\d+(?:\.\d+){0,2}", original):
+    elif is_bare_version(original):
         # A plain Poetry version is an exact pin, so do not truncate.
         candidate = info.latest
     else:

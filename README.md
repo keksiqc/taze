@@ -220,7 +220,9 @@ Updates are planned before any file is modified. A proposed version that cannot
 satisfy the rewritten requirement is reported but not written; upper bounds
 are never silently removed. TOML changes target the exact dependency rather than
 matching arbitrary text, preserving comments and line endings. Platform markers
-are retained and examined regardless of the host operating system.
+are retained and examined regardless of the host operating system. Python-version
+markers are resolved against a known target lower bound; ambiguous conditional
+declarations without a safe target are left unchanged.
 
 Taze queries public PyPI only. Direct URLs and explicit uv/Poetry sources are
 skipped. When a known configuration or requirements file specifies a non-PyPI
@@ -238,6 +240,10 @@ writes Actions only; use `--write` to also write Python dependencies.
 `taze -i` writes updates, then chooses an installer from the project metadata:
 `uv sync`, `poetry install`, `pdm install`, or `pixi install`. `-u` is an alias for
 `-i`. Recursive installation runs once per affected project or uv workspace.
+When member projects change, uv syncs all workspace packages. Separate
+requirements files in managed projects are not injected into the locked
+environment: taze reports them as not installed and returns a nonzero status
+if installation was requested.
 
 JSON changes only the output format: `--json --install` still installs after
 writing. JSON includes `planned_target` for each dependency, or `null` when no

@@ -301,7 +301,7 @@ def test_plan_refuses_changed_source_after_registry_lookup(tmp_path, registry):
     registry.side_effect = changed
     result = invoke(tmp_path, "-w")
     assert result.exit_code == 1
-    assert "changed since dependency discovery" in result.stderr
+    assert "changed since dependency discovery" in " ".join(result.stderr.split())
     assert "other-dep>=1.0" in path.read_text()
 
 
@@ -346,3 +346,240 @@ def test_pep503_names_match_filters_and_per_package_modes(tmp_path, registry):
     result = invoke(tmp_path, "-n", "demo.pkg", "-w")
     assert result.exit_code == 0
     assert "Demo_Pkg>=2.0a1" in path.read_text()
+
+
+def test_declining_interactive_write_prevents_action_pinning(tmp_path, registry):
+    action = workflow(tmp_path)
+    before = action.read_bytes()
+    with patch(
+        "taze.core.resolution.fetch_github_action_info",
+        return_value=ActionResolution("v1.2.0", None, None, "a" * 40),
+    ):
+        result = invoke(tmp_path, "-I", "--github-actions-pin", input="a\nn\n")
+    assert result.exit_code == 0, result.output
+    assert action.read_bytes() == before
+
+
+def test_nested_uv_config_applies_to_descendants(tmp_path, registry):
+    pkg = tmp_path / "pkg"
+    service = pkg / "service"
+    service.mkdir(parents=True)
+    (pkg / "uv.toml").write_text('[[index]]\nurl = "https://private.invalid/simple"\ndefault = true\n')
+    path = service / "requirements.txt"
+    path.write_text("internal-demo>=1.0\n")
+    before = path.read_bytes()
+    result = invoke(tmp_path, "-r", "-w")
+    assert result.exit_code == 0, result.output
+    registry.assert_not_called()
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("args", [(), ("--check",), ("--json",)])
+def test_malformed_uv_config_fails_and_never_queries_registry(tmp_path, registry, args):
+    (tmp_path / "uv.toml").write_text("[[index]")
+    path = tmp_path / "requirements.txt"
+    path.write_text("internal-demo>=1.0\n")
+    before = path.read_bytes()
+    result = invoke(tmp_path, *args)
+    assert result.exit_code == 1, result.output
+    assert "Failed to read source configuration" in " ".join(result.stderr.split())
+    assert "uv.toml" in "".join(result.stderr.split())
+    assert "already up-to-date" not in result.stdout
+    registry.assert_not_called()
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("table", ["dependencies", "dev-dependencies", "group.test.dependencies"])
+def test_poetry_sources_exclude_duplicate_pep621_declarations(tmp_path, registry, table):
+    path = project(
+        tmp_path,
+        ["Internal_Demo>=1.0", "public-demo>=1.0"],
+        f'[tool.poetry.{table}]\ninternal-demo = {{ version = ">=1.0", source = "corp" }}\n'
+        '[[tool.poetry.source]]\nname = "corp"\nurl = "https://private.invalid/simple"\npriority = "explicit"\n',
+    )
+    result = invoke(tmp_path, "-w")
+    assert result.exit_code == 0, result.output
+    assert [call.args[0] for call in registry.call_args_list] == ["public-demo"]
+    assert tomllib.loads(path.read_text())["project"]["dependencies"] == [
+        "Internal_Demo>=1.0",
+        "public-demo>=2.0",
+    ]
+
+
+@pytest.mark.parametrize(
+    "option",
+    ["-ihttps://private.invalid/simple", "-i https://private.invalid/simple", "-f./wheels", "-f ./wheels"],
+)
+def test_requirements_short_options_are_source_aware(tmp_path, registry, option):
+    path = tmp_path / "requirements.txt"
+    path.write_text(f"{option}\ninternal-demo>=1.0\n")
+    before = path.read_bytes()
+    assert invoke(tmp_path, "-w").exit_code == 0
+    registry.assert_not_called()
+    assert path.read_bytes() == before
+
+
+def test_recursive_uv_member_install_selects_all_workspace_packages(tmp_path, registry):
+    project(tmp_path, [], '[tool.uv.workspace]\nmembers = ["packages/*"]\n')
+    project(tmp_path / "packages/a", ["demo-dep>=1.0"])
+    with patch("taze.core.runner.subprocess.run", return_value=type("Result", (), {"returncode": 0})()) as installer:
+        result = invoke(tmp_path, "-r", "-i")
+    assert result.exit_code == 0, result.output
+    assert installer.call_count == 1
+    assert installer.call_args.args[0] == ["uv", "sync", "--all-packages"]
+    assert installer.call_args.kwargs["cwd"] == tmp_path
+
+
+def test_unreferenced_nested_requirements_are_explicitly_reported_not_installed(tmp_path, registry):
+    project(tmp_path, [])
+    nested = tmp_path / "tools"
+    nested.mkdir()
+    path = nested / "requirements.txt"
+    path.write_text("demo-dep>=1.0\n")
+    with patch("taze.core.runner.subprocess.run") as installer:
+        result = invoke(tmp_path, "-r", "--json", "-i")
+    assert result.exit_code == 1, result.output
+    assert "not installed automatically" in " ".join(result.stderr.split())
+    assert "requirements.txt" in "".join(result.stderr.split())
+    assert path.read_text().strip() == "demo-dep>=2.0"
+    assert json.loads(result.stdout)
+    installer.assert_not_called()
+
+
+def test_pixi_metadata_takes_priority_over_requirements_fallback(tmp_path, registry):
+    (tmp_path / "pixi.toml").write_text('[workspace]\nname = "demo"\n')
+    (tmp_path / "requirements.txt").write_text("demo-dep>=1.0\n")
+    with patch("taze.core.runner.subprocess.run", return_value=type("Result", (), {"returncode": 0})()) as installer:
+        result = invoke(tmp_path, "-i")
+    assert result.exit_code == 1, result.output  # pixi does not consume arbitrary requirements files
+    assert installer.call_args.args[0] == ["pixi", "install"]
+    assert "not installed automatically" in " ".join(result.stderr.split())
+
+
+def test_requirements_only_install_preserves_each_file(tmp_path, registry):
+    (tmp_path / "requirements-a.txt").write_text("demo-dep>=1.0\n")
+    (tmp_path / "requirements-b.txt").write_text("other-dep>=1.0\n")
+    with patch("taze.core.runner.subprocess.run", return_value=type("Result", (), {"returncode": 0})()) as installer:
+        result = invoke(tmp_path, "-i")
+    assert result.exit_code == 0, result.output
+    assert installer.call_args.args[0] == [
+        "uv",
+        "pip",
+        "install",
+        "-r",
+        "requirements-a.txt",
+        "-r",
+        "requirements-b.txt",
+    ]
+
+
+@pytest.mark.parametrize("marker", ['python_version < "3.10"', 'python_version >= "3.12" or sys_platform == "win32"'])
+def test_unknown_conditional_python_target_is_not_updated(tmp_path, registry, marker):
+    path = tmp_path / "requirements.txt"
+    path.write_text(f"demo-dep>=1.0; {marker}\n")
+    before = path.read_bytes()
+    assert invoke(tmp_path, "-w").exit_code == 0
+    registry.assert_not_called()
+    assert path.read_bytes() == before
+
+
+def test_python_marker_selects_against_project_floor_not_host(tmp_path, registry):
+    path = project(tmp_path, ['demo-dep>=1.0; python_version < "3.10"'])
+    # Python version compatibility should use the project floor (3.8).
+    path.write_text(path.read_text().replace('name = "demo"', 'name = "demo"\nrequires-python = ">=3.8"'))
+    data = metadata()
+    data["releases"]["1.0"][0]["requires_python"] = ">=3.8"
+    data["releases"]["2.0"][0]["requires_python"] = ">=3.10"
+    registry.return_value = data
+    before = path.read_bytes()
+    result = invoke(tmp_path, "-w")
+    assert result.exit_code == 0, result.output
+    registry.assert_called_once()
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    "marker",
+    [
+        'python_version >= "3.12"',
+        '"3.11" < python_version',
+        'python_full_version >= "3.12.0" and sys_platform == "win32"',
+    ],
+)
+def test_python_marker_lower_bound_can_enable_compatible_update(tmp_path, registry, marker):
+    path = project(tmp_path, [f"demo-dep>=1.0; {marker}"])
+    path.write_text(path.read_text().replace('name = "demo"', 'name = "demo"\nrequires-python = ">=3.8"'))
+    data = metadata()
+    data["releases"]["2.0"][0]["requires_python"] = ">=3.12"
+    registry.return_value = data
+    result = invoke(tmp_path, "-w")
+    assert result.exit_code == 0, result.output
+    assert tomllib.loads(path.read_text())["project"]["dependencies"] == [f"demo-dep>=2.0; {marker}"]
+
+
+def test_poetry_epoch_pin_round_trips(tmp_path):
+    path = tmp_path / "pyproject.toml"
+    path.write_text('[tool.poetry.dependencies]\nfoo = "1.0" # keep\n')
+    groups = parse_pyproject_deps(path)
+    dep = groups["poetry"][0]
+    dep.latest, dep.bump = "1!2.0", "major"
+    assert write_pyproject_updates(path, groups) == 1
+    assert path.read_text() == '[tool.poetry.dependencies]\nfoo = "1!2.0" # keep\n'
+    parsed = parse_pyproject_deps(path)["poetry"][0]
+    assert parsed.raw == "foo==1!2.0"
+    assert parsed.current == "1!2.0"
+
+
+def test_prerelease_python_floor_does_not_skip_final_release():
+    assert minimum_python(">3.12.0rc1") == Version("3.12.0")
+    assert minimum_python(">3.12.0.dev1") == Version("3.12.0")
+    assert minimum_python(">3.12.0") == Version("3.12.1")
+
+
+def test_failed_github_release_dates_not_persisted_but_empty_success_is(tmp_path, monkeypatch):
+    from taze.io.cache import load_cache, save_cache
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    tag = {"name": "v2.0.0", "commit": {"sha": "a" * 40}}
+    with (
+        patch("taze.registries.github._request_tags", return_value=[tag]),
+        patch("taze.registries.github._request_json", return_value=None),
+    ):
+        cache = RegistryCache()
+        result = fetch_github_action_info("owner/example", current_version="v1.0.0", maturity_period=7, cache=cache)
+        assert result.latest == "v1.0.0"
+        save_cache(cache)
+    key = "github-releases:owner/example"
+    reopened = load_cache()
+    assert key not in reopened
+    with patch("taze.registries.github._request_json", return_value=[]):
+        result = fetch_github_action_info("owner/example", current_version="v1.0.0", maturity_period=7, cache=reopened)
+        assert result.latest == "v1.0.0"
+        save_cache(reopened)
+    assert load_cache()[key] == {}
+    with patch(
+        "taze.registries.github._request_json",
+        return_value=[{"tag_name": "v2.0.0", "published_at": "2020-01-01T00:00:00Z"}],
+    ):
+        recovered = fetch_github_action_info(
+            "owner/example", current_version="v1.0.0", maturity_period=7, cache=cache, force=True
+        )
+        assert recovered.latest == "v1.0.0"  # a failing lookup is not retried within the same scan
+        fresh = fetch_github_action_info(
+            "owner/example",
+            current_version="v1.0.0",
+            maturity_period=7,
+            cache=RegistryCache({"github:owner/example": [tag]}),
+        )
+        assert fresh.latest == "v2.0.0"
+
+
+def test_unknown_nearest_project_floor_does_not_inherit_parent_floor(tmp_path, registry):
+    root = project(tmp_path, [])
+    root.write_text(root.read_text().replace('name = "demo"', 'name = "demo"\nrequires-python = ">=3.12"'))
+    child = project(tmp_path / "child", ['demo-dep>=1.0; python_version < "3.13"'])
+    child.write_text(child.read_text().replace('name = "demo"', 'name = "demo"\nrequires-python = "<3.13"'))
+    before = child.read_bytes()
+    assert invoke(tmp_path, "-r", "-w").exit_code == 0
+    registry.assert_not_called()
+    assert child.read_bytes() == before

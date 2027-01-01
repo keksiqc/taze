@@ -214,15 +214,15 @@ def _request_tags(repo: str, *, timeout: float, retries: int) -> list[dict] | No
     return tags or None
 
 
-def _release_dates(repo: str, *, timeout: float, retries: int) -> dict[str, float]:
+def _release_dates(repo: str, *, timeout: float, retries: int) -> dict[str, float] | None:
     data = _request_json(
         f"https://api.github.com/repos/{quote(repo, safe='/')}/releases?per_page=100",
         timeout=timeout,
         retries=retries,
         decoder=_RELEASES_DECODER,
     )
-    if not data:
-        return {}
+    if data is None:
+        return None
     result: dict[str, float] = {}
     for item in data:
         if not isinstance(item, dict) or not isinstance(item.get("tag_name"), str):
