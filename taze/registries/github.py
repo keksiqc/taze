@@ -82,18 +82,6 @@ def fetch_github_action_info(
     )
     if not isinstance(data, list):
         return ActionResolution(None, None, None, None)
-    release_dates = (
-        get_metadata(
-            cache,
-            f"github-releases:{repo}",
-            lambda: _release_dates(repo, timeout=timeout, retries=max(0, retries)),
-            force=force,
-        )
-        if maturity_period > 0
-        else {}
-    )
-    if not isinstance(release_dates, dict):
-        return ActionResolution(None, None, None, None)
     candidates: list[tuple[Version, str, str | None]] = []
     for item in data:
         if not isinstance(item, dict):
@@ -114,17 +102,6 @@ def fetch_github_action_info(
     current = parse_action_version(current_version)
     if current is not None:
         candidates = [item for item in candidates if item[0] > current]
-    cutoff = time.time() - maturity_period * 24 * 60 * 60
-    mature_excluded = normalise_version_ranges(maturity_exclude_ranges)
-
-    def mature(item: tuple[Version, str, str | None]) -> bool:
-        if not maturity_period or any(spec.contains(item[0], prereleases=True) for spec in mature_excluded):
-            return True
-        timestamp = release_dates.get(item[1])
-        return isinstance(timestamp, (int, float)) and timestamp <= cutoff
-
-    if maturity_period > 0:
-        candidates = [item for item in candidates if mature(item)]
     included = normalise_version_ranges(include_ranges)
     if included:
         candidates = [item for item in candidates if any(spec.contains(item[0], prereleases=True) for spec in included)]
@@ -145,10 +122,44 @@ def fetch_github_action_info(
         elif effective_mode == "minor":
             candidates = [item for item in candidates if item[0].major == current.major]
 
+    mature_excluded = normalise_version_ranges(maturity_exclude_ranges)
+
+    def needs_date(version: Version) -> bool:
+        return maturity_period > 0 and not any(spec.contains(version, prereleases=True) for spec in mature_excluded)
+
+    current_sha = known_tags.get(current_version or "")
+    # Only an eligible update or a current reference that may be pinned needs
+    # conclusive date evidence. An exempt version sharing the current SHA
+    # already satisfies the pin's maturity policy.
+    needs_release_dates = any(needs_date(version) for version, _, _ in candidates)
+    if not candidates and current is not None and current_sha is not None and needs_date(current):
+        needs_release_dates = not any(
+            sha == current_sha and not needs_date(version) for version, _, sha in all_candidates
+        )
+    release_dates = (
+        get_metadata(
+            cache,
+            f"github-releases:{repo}",
+            lambda: _release_dates(repo, timeout=timeout, retries=max(0, retries)),
+            force=force,
+        )
+        if needs_release_dates
+        else {}
+    )
+    if not isinstance(release_dates, dict):
+        return ActionResolution(None, None, None, None)
+    cutoff = time.time() - maturity_period * 24 * 60 * 60
+
+    def mature(item: tuple[Version, str, str | None]) -> bool:
+        if not needs_date(item[0]):
+            return True
+        timestamp = release_dates.get(item[1])
+        return isinstance(timestamp, (int, float)) and timestamp <= cutoff
+
+    candidates = [item for item in candidates if mature(item)]
     if not candidates:
         # Nothing newer, but still report the current tag's SHA so callers can
         # pin an already-up-to-date reference (e.g. --github-actions-pin).
-        current_sha = known_tags.get(current_version or "")
         if current is not None and not mature((current, current_version or "", current_sha)):
             # A floating tag is safe to pin only if it points to a known
             # mature release. Unknown timestamps never bypass the policy.
