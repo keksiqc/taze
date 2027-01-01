@@ -93,7 +93,7 @@ def fetch_github_action_info(
         else {}
     )
     if not isinstance(release_dates, dict):
-        release_dates = {}
+        return ActionResolution(None, None, None, None)
     candidates: list[tuple[Version, str, str | None]] = []
     for item in data:
         if not isinstance(item, dict):
