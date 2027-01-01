@@ -13,7 +13,7 @@ from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
 
 from taze.models import DepInfo
-from taze.versioning import caret_range, normalize_name, tilde_range
+from taze.versioning import caret_range, is_bare_version, normalize_name, tilde_range
 
 
 if TYPE_CHECKING:
@@ -92,7 +92,7 @@ def _array_entries(value: object, path: tuple[str, ...]) -> list[tuple[str, Entr
 def _poetry_requirement(name: str, value: object) -> tuple[str, str] | None:
     """Turn a simple Poetry constraint into a PEP 508 requirement."""
     if isinstance(value, dict):
-        if any(key in value for key in ("git", "path", "url", "source")):
+        if any(key in value for key in ("git", "path", "url", "source", "python", "markers")):
             return None
         value = value.get("version")
     if not isinstance(value, str) or not value or value in {"*", "latest"}:
@@ -108,8 +108,8 @@ def _poetry_requirement(name: str, value: object) -> tuple[str, str] | None:
         if converted is None:
             return None
         constraint = converted
-    elif re.fullmatch(r"v?\d+(?:\.\d+){0,2}", constraint):
-        constraint = f"=={constraint.lstrip('v')}"
+    elif is_bare_version(constraint):
+        constraint = f"=={constraint}"
     return f"{name}{constraint}", value
 
 
@@ -259,7 +259,9 @@ def source_policy(data: Mapping[str, Any]) -> SourcePolicy:
     poetry = tool.get("poetry", {})
     pdm = tool.get("pdm", {})
     sources = uv.get("sources", {}) if isinstance(uv, dict) else {}
-    excluded = frozenset(canonicalize_name(name) for name in sources) if isinstance(sources, dict) else frozenset()
+    excluded: set[str] = {canonicalize_name(name) for name in sources} if isinstance(sources, dict) else set()
+    if isinstance(poetry, dict):
+        excluded.update(_poetry_source_names(poetry))
     # Non-explicit indexes may serve any package; querying public PyPI
     # instead would be unsafe, even if PyPI remains a fallback.
     indexes = uv.get("index", []) if isinstance(uv, dict) else []
@@ -280,7 +282,27 @@ def source_policy(data: Mapping[str, Any]) -> SourcePolicy:
         )
     if isinstance(pdm, dict):
         custom |= any(isinstance(index, dict) and not _is_pypi(index.get("url")) for index in pdm.get("source", []))
-    return SourcePolicy(excluded, custom)
+    return SourcePolicy(frozenset(excluded), custom)
+
+
+def _poetry_source_names(poetry: Mapping[str, Any]) -> set[str]:
+    """Exclude explicitly sourced names even if also declared under PEP 621."""
+    sections = [poetry.get("dependencies"), poetry.get("dev-dependencies")]
+    groups = poetry.get("group", {})
+    if isinstance(groups, dict):
+        sections.extend(group.get("dependencies") for group in groups.values() if isinstance(group, dict))
+    excluded: set[str] = set()
+    for section in sections:
+        if not isinstance(section, dict):
+            continue
+        for name, value in section.items():
+            specs = value if isinstance(value, list) else [value]
+            if any(
+                isinstance(spec, dict) and any(key in spec for key in ("source", "git", "path", "url"))
+                for spec in specs
+            ):
+                excluded.add(canonicalize_name(name))
+    return excluded
 
 
 def read_project_data(path: Path) -> dict[str, Any]:
@@ -314,11 +336,10 @@ def parse_requirements(path: Path) -> list[DepInfo]:
     lines = path.read_text(encoding="utf-8").splitlines()
     for line in lines:
         stripped = line.strip()
-        if re.match(r"^(?:--no-index|--find-links|-f)(?:[=\s]|$)", stripped):
+        if re.match(r"^--(?:no-index|find-links)(?:[=\s]|$)", stripped) or stripped.startswith("-f"):
             return []
-        if (match := re.match(r"^(?:--(?:extra-)?index-url|-i)(?:[=\s]+)(\S+)", stripped)) and not _is_pypi(
-            match.group(1)
-        ):
+        match = re.match(r"^(?:--(?:extra-)?index-url(?:[=\s]+)|-i(?:[=\s]*))(\S+)", stripped)
+        if match and not _is_pypi(match.group(1)):
             return []
     return [
         info

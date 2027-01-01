@@ -30,3 +30,12 @@ def tilde_range(value: str) -> str | None:
 def normalize_name(value: str) -> str:
     """Normalize package names without changing GitHub repository punctuation."""
     return value.lower() if "/" in value else canonicalize_name(value)
+
+
+def is_bare_version(value: str) -> bool:
+    """Recognize bare PEP 440 versions, including epochs and prereleases."""
+    try:
+        Version(value)
+    except InvalidVersion:
+        return False
+    return True

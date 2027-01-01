@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import fnmatch
 import tomllib
+from dataclasses import dataclass
 from pathlib import Path
 
 
@@ -60,27 +61,55 @@ def _workspace_root(directory: Path, root: Path) -> Path:
     return directory
 
 
-def install_commands(paths: tuple[Path, ...], root: Path) -> list[tuple[Path, list[str]]]:
+@dataclass(frozen=True)
+class InstallationPlan:
+    commands: tuple[tuple[Path, list[str]], ...]
+    unhandled_requirements: tuple[Path, ...]
+
+
+def _has_project_metadata(directory: Path) -> bool:
+    return any(
+        (directory / name).is_file()
+        for name in ("pyproject.toml", "uv.lock", "poetry.lock", "pdm.lock", "pixi.lock", "pixi.toml")
+    )
+
+
+def plan_installation(paths: tuple[Path, ...], root: Path) -> InstallationPlan:
+    """Plan installs from changed files, without silently consuming arbitrary requirements."""
     projects: dict[Path, list[Path]] = {}
     for path in paths:
         directory = next(
-            (
-                parent
-                for parent in path.parents
-                if parent.is_relative_to(root) and (parent / "pyproject.toml").is_file()
-            ),
+            (parent for parent in path.parents if parent.is_relative_to(root) and _has_project_metadata(parent)),
             path.parent,
         )
         directory = _workspace_root(directory, root)
         projects.setdefault(directory, []).append(path)
     commands: list[tuple[Path, list[str]]] = []
+    unhandled: list[Path] = []
     for directory, files in projects.items():
-        if not (directory / "pyproject.toml").is_file():
-            requirements = [path for path in files if path.name.startswith("requirements")]
+        requirements = [path for path in files if path.name.startswith("requirements")]
+        if not _has_project_metadata(directory):
             if requirements:
                 commands.append(
-                    (directory, ["uv", "pip", "install", *(arg for path in requirements for arg in ("-r", path.name))])
+                    (
+                        directory,
+                        [
+                            "uv",
+                            "pip",
+                            "install",
+                            *(arg for path in requirements for arg in ("-r", str(path.relative_to(directory)))),
+                        ],
+                    )
                 )
-                continue
-        commands.append((directory, install_command(directory)))
-    return commands
+            continue
+
+        # A locked project installer need not consume a separate requirements
+        # file. Never inject it into the managed environment via uv pip.
+        unhandled.extend(requirements)
+        manifests = [path for path in files if path.name == "pyproject.toml"]
+        if manifests or any(path.parent == directory for path in requirements):
+            command = install_command(directory)
+            if command == ["uv", "sync"] and any(path.parent != directory for path in manifests):
+                command.append("--all-packages")
+            commands.append((directory, command))
+    return InstallationPlan(tuple(commands), tuple(unhandled))

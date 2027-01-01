@@ -9,10 +9,11 @@ import urllib.parse
 import urllib.request
 from collections.abc import MutableMapping
 from datetime import UTC, date, datetime
-from typing import NamedTuple
+from typing import Any, NamedTuple
 from urllib.error import URLError
 
 import msgspec
+from packaging.requirements import InvalidRequirement, Requirement
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
@@ -257,11 +258,101 @@ def minimum_python(requirement: str | None) -> Version | None:
         try:
             candidate = Version(spec.version.rstrip("*").rstrip("."))
             if spec.operator == ">":
-                candidate = Version(f"{candidate.major}.{candidate.minor}.{candidate.micro + 1}")
+                if candidate.is_prerelease or candidate.is_devrelease:
+                    # The final release of a prerelease boundary is already
+                    # admitted (e.g. >3.12.0rc1 includes 3.12.0).
+                    candidate = Version(candidate.base_version)
+                else:
+                    candidate = Version(f"{candidate.major}.{candidate.minor}.{candidate.micro + 1}")
             candidates.append(candidate)
         except InvalidVersion:
             continue
     return max(candidates, default=None)
+
+
+def conditional_python_target(
+    raw: str, project_floor: Version | None, project_requirement: str | None = None
+) -> tuple[bool, Version | None]:
+    """Return a safe lower-bound target for a Python-version marker.
+
+    Non-Python markers do not restrict the scan to the current platform.
+    For ambiguous disjunctions or predicates without an established lower
+    bound, skip rather than guess using the host Python.
+    """
+    try:
+        marker = Requirement(raw).marker
+    except InvalidRequirement:
+        return False, None
+    if marker is None:
+        return True, project_floor
+
+    # Packaging exposes evaluation but not public marker-tree traversal.
+    # Inspect only the known PEP 508 tree shape, failing closed on anything
+    # unsupported; never evaluate the non-Python atoms against this machine.
+    atoms: list[tuple[str, str, str]] = []
+    disjunction = False
+
+    def collect(node: Any) -> None:
+        nonlocal disjunction
+        if isinstance(node, list):
+            for item in node:
+                collect(item)
+        elif isinstance(node, tuple) and len(node) == 3:
+            lhs, op, rhs = node
+            if lhs.value in ("python_version", "python_full_version") and type(lhs).__name__ == "Variable":
+                atoms.append((lhs.value, op.value, rhs.value))
+            elif rhs.value in ("python_version", "python_full_version") and type(rhs).__name__ == "Variable":
+                reversed_op = {"<": ">", "<=": ">=", ">": "<", ">=": "<=", "==": "==", "!=": "!=", "===": "==="}.get(
+                    op.value, ""
+                )
+                atoms.append((rhs.value, reversed_op, lhs.value))
+        elif node == "or":
+            disjunction = True
+        elif node != "and":
+            raise ValueError("Unknown marker expression")
+
+    try:
+        collect(marker._markers)
+    except (AttributeError, TypeError, ValueError):
+        return False, None
+    if not atoms:
+        return True, project_floor
+    if disjunction:
+        return False, None
+
+    floors = [project_floor] if project_floor is not None else []
+    predicates: list[tuple[str, SpecifierSet]] = []
+    try:
+        for variable, operator, value in atoms:
+            if operator not in {">", ">=", "<", "<=", "==", "!=", "~=", "==="}:
+                return False, None
+            bound = Version(value)
+            if variable == "python_version":
+                # python_version is the major.minor pair, not a patch version.
+                if not re.fullmatch(r"\d+\.\d+", value) or operator in {"~=", "==="}:
+                    return False, None
+                if operator == ">":
+                    floors.append(Version(f"{bound.major}.{bound.minor + 1}"))
+                elif operator in {">=", "=="}:
+                    floors.append(bound)
+            elif operator in {">", ">=", "==", "~=", "==="}:
+                candidate = minimum_python(f"{operator}{value}")
+                if candidate is None:
+                    return False, None
+                floors.append(candidate)
+            predicates.append((variable, SpecifierSet(f"{operator}{value}")))
+        if not floors:
+            return False, None
+        target = max(floors)
+        if project_requirement and not SpecifierSet(project_requirement).contains(target, prereleases=True):
+            return False, None
+        for variable, predicate in predicates:
+            value = Version(f"{target.major}.{target.minor}") if variable == "python_version" else target
+            if not predicate.contains(value, prereleases=True):
+                return False, None
+    except (InvalidSpecifier, InvalidVersion):
+        return False, None
+    return True, target
 
 
 def _python_requirement_compatible(requirement: object, current: Version | None = None) -> bool:

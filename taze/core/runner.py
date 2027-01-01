@@ -19,7 +19,7 @@ from taze.core.resolution import ResolvePolicy, resolve_deps
 from taze.io.actions import is_action_file, parse_actions
 from taze.io.cache import load_cache, save_cache
 from taze.io.discovery import discover_files
-from taze.io.installers import install_commands
+from taze.io.installers import InstallationPlan, plan_installation
 from taze.io.parsers import (
     SourcePolicy,
     parse_project_name,
@@ -58,17 +58,25 @@ class Workspace:
 
     groups: Resolved = field(default_factory=dict)
     local_package_names: set[str] = field(default_factory=set)
-    project_pythons: dict[Path, Version] = field(default_factory=dict)
+    project_python_requirements: dict[Path, str] = field(default_factory=dict)
     project_sources: dict[Path, SourcePolicy] = field(default_factory=dict)
     incomplete: bool = False
+    invalid_source_config: bool = False
     originals: dict[Path, bytes] = field(default_factory=dict)
 
     def python_for(self, file_path: Path) -> Version | None:
-        """The ``requires-python`` floor of the nearest enclosing project, if any."""
-        for directory in (file_path.parent, *file_path.parent.parents):
-            if directory in self.project_pythons:
-                return self.project_pythons[directory]
-        return None
+        """Use the floor of the nearest declared project requirement, if known."""
+        return minimum_python(self.python_requirement_for(file_path))
+
+    def python_requirement_for(self, path: Path) -> str | None:
+        return next(
+            (
+                self.project_python_requirements[parent]
+                for parent in path.parents
+                if parent in self.project_python_requirements
+            ),
+            None,
+        )
 
     def allows(self, path: Path, info: DepInfo) -> bool:
         if info.source == "github-actions":
@@ -128,7 +136,7 @@ def run(root: Path, cfg: TazeConfig, *, no_retry: bool = False) -> None:
             if skipped:
                 error_console.print(f"[yellow]![/] {path}: skipped unsafe or unsupported updates: {', '.join(skipped)}")
     write, install = options.write, options.install
-    pin_only = options.pin_actions and not cfg.dry_run
+    pin_only = options.pin_actions and not cfg.dry_run and not cfg.interactive
     if cfg.output_json:
         render_json(
             {str(path): groups for path, groups in resolved.items()},
@@ -140,6 +148,8 @@ def run(root: Path, cfg: TazeConfig, *, no_retry: bool = False) -> None:
         if total_outdated or errors or cfg.all_deps or plan.count:
             console.print()
             _render_all(resolved, cfg, _file_labels(resolved, root))
+        elif workspace.incomplete:
+            error_console.print("[yellow]![/] Dependency check incomplete")
         else:
             console.print("[green]dependencies are already up-to-date[/]")
         if cfg.interactive and not write and not cfg.dry_run and plan.count:
@@ -147,6 +157,7 @@ def run(root: Path, cfg: TazeConfig, *, no_retry: bool = False) -> None:
             console.print()
 
     selected = plan.for_write(write=write, pin_actions=pin_only)
+    installation = plan_installation(selected.python_files, root)
     if selected.count:
         try:
             selected.apply()
@@ -160,15 +171,21 @@ def run(root: Path, cfg: TazeConfig, *, no_retry: bool = False) -> None:
                 install = Confirm.ask("  [green]Install now?[/]", default=True, console=console)
                 console.print()
             elif not install:
-                for directory, command in install_commands(selected.python_files, root):
+                for directory, command in installation.commands:
                     console.print(f"  [dim]Run [cyan]{' '.join(command)}[/] in {directory} to install the updates.[/]")
+                _report_unhandled_requirements(installation, silent=cfg.silent)
     elif plan.count and not (cfg.silent or cfg.output_json):
         console.print(f"  [dim]Run [cyan]taze -w[/] to write {plan.count} update(s)[/]")
         console.print()
 
     if install and not cfg.dry_run:
-        for directory, command in install_commands(selected.python_files, root):
+        for directory, command in installation.commands:
             _install(directory, command, silent=cfg.silent, json_output=cfg.output_json)
+        _report_unhandled_requirements(installation, silent=cfg.silent)
+        if installation.unhandled_requirements:
+            raise typer.Exit(1)
+    if workspace.invalid_source_config:
+        raise typer.Exit(1)
     _exit(cfg, total_outdated + errors + workspace.incomplete)
 
 
@@ -223,7 +240,9 @@ def _collect(root: Path, cfg: TazeConfig) -> Workspace:
             workspace.originals[path] = original
             projects[path] = data
             name = parse_project_name(path, data=data)
-            python = minimum_python(parse_requires_python(path, data=data))
+            requirement = parse_requires_python(path, data=data)
+            if requirement:
+                workspace.project_python_requirements[path.parent] = requirement
             workspace.project_sources[path.parent] = source_policy(data)
         except (AttributeError, OSError, TypeError, ValueError):
             workspace.project_sources[path.parent] = SourcePolicy(custom_registry=True)
@@ -231,10 +250,11 @@ def _collect(root: Path, cfg: TazeConfig) -> Workspace:
             continue
         if name:
             workspace.local_package_names.add(name)
-        if python:
-            workspace.project_pythons[path.parent] = python
 
-    for directory in {root, *(path.parent for path in files)}:
+    directories = {root}
+    for path in files:
+        directories.update(parent for parent in path.parents if parent.is_relative_to(root))
+    for directory in sorted(directories):
         config = directory / "uv.toml"
         if config.is_file():
             try:
@@ -243,9 +263,12 @@ def _collect(root: Path, cfg: TazeConfig) -> Workspace:
                 workspace.project_sources[directory] = SourcePolicy(
                     inherited.excluded | existing.excluded, inherited.custom_registry or existing.custom_registry
                 )
-            except (OSError, ValueError, TypeError, AttributeError):
+            except (OSError, ValueError, TypeError, AttributeError) as error:
                 workspace.project_sources[directory] = SourcePolicy(custom_registry=True)
                 workspace.incomplete = True
+                workspace.invalid_source_config = True
+                if not cfg.silent:
+                    error_console.print(f"[red]✗[/]  Failed to read source configuration {config}: {error}")
     for path in files:
         try:
             original = workspace.originals.get(path)
@@ -299,6 +322,7 @@ def _resolve(workspace: Workspace, policy: ResolvePolicy, cfg: TazeConfig) -> Re
                     policy,
                     cache=cache,
                     python_version=workspace.python_for(path),
+                    python_requirement=workspace.python_requirement_for(path),
                     on_progress=lambda n: progress.update(task_id, advance=n),
                 )
                 for label, infos in groups.items()
@@ -336,6 +360,14 @@ def _select_interactively(resolved: Resolved, cfg: TazeConfig, labels: dict[Path
 def _render_all(resolved: Resolved, cfg: TazeConfig, labels: dict[Path, str]) -> None:
     for path, groups in resolved.items():
         render_file(labels[path], groups, mode=cfg.mode, show_up_to_date=cfg.all_deps, sort=cfg.sort, grouped=cfg.group)
+
+
+def _report_unhandled_requirements(installation: InstallationPlan, *, silent: bool) -> None:
+    if not silent:
+        for path in installation.unhandled_requirements:
+            error_console.print(
+                f"[yellow]![/] {path}: not installed automatically; install separately in an appropriate environment."
+            )
 
 
 def _install(directory: Path, command: list[str], *, silent: bool, json_output: bool = False) -> None:
