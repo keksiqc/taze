@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import fnmatch
+import posixpath
 import tomllib
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
 
 
@@ -40,6 +42,29 @@ def _uses_tool(project_dir: Path, tool: str) -> bool:
         return False
 
 
+def _workspace_pattern_matches(relative: str, pattern: str) -> bool:
+    """Match normalized uv globs; only a whole ** segment crosses directories."""
+    parts = relative.split("/")
+    patterns = posixpath.normpath(pattern).split("/")
+
+    @cache
+    def matches(path_index: int, pattern_index: int) -> bool:
+        if pattern_index == len(patterns):
+            return path_index == len(parts)
+        segment = patterns[pattern_index]
+        if segment == "**":
+            return matches(path_index, pattern_index + 1) or (
+                path_index < len(parts) and matches(path_index + 1, pattern_index)
+            )
+        return (
+            path_index < len(parts)
+            and fnmatch.fnmatchcase(parts[path_index], segment)
+            and matches(path_index + 1, pattern_index + 1)
+        )
+
+    return matches(0, 0)
+
+
 def _workspace_root(directory: Path, root: Path) -> Path:
     """Use the enclosing declared uv workspace for its members, not every ancestor."""
     for parent in (directory, *directory.parents):
@@ -54,8 +79,8 @@ def _workspace_root(directory: Path, root: Path) -> Path:
             continue
         rel = directory.relative_to(parent).as_posix()
         if parent == directory or (
-            any(fnmatch.fnmatchcase(rel, pattern) for pattern in workspace.get("members", []))
-            and not any(fnmatch.fnmatchcase(rel, pattern) for pattern in workspace.get("exclude", []))
+            any(_workspace_pattern_matches(rel, pattern) for pattern in workspace.get("members", []))
+            and not any(_workspace_pattern_matches(rel, pattern) for pattern in workspace.get("exclude", []))
         ):
             return parent
     return directory

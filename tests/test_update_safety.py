@@ -547,7 +547,7 @@ def test_failed_github_release_dates_not_persisted_but_empty_success_is(tmp_path
     ):
         cache = RegistryCache()
         result = fetch_github_action_info("owner/example", current_version="v1.0.0", maturity_period=7, cache=cache)
-        assert result.latest == "v1.0.0"
+        assert result.latest is None
         save_cache(cache)
     key = "github-releases:owner/example"
     reopened = load_cache()
@@ -564,7 +564,7 @@ def test_failed_github_release_dates_not_persisted_but_empty_success_is(tmp_path
         recovered = fetch_github_action_info(
             "owner/example", current_version="v1.0.0", maturity_period=7, cache=cache, force=True
         )
-        assert recovered.latest == "v1.0.0"  # a failing lookup is not retried within the same scan
+        assert recovered.latest is None  # a failing lookup is not retried within the same scan
         fresh = fetch_github_action_info(
             "owner/example",
             current_version="v1.0.0",
@@ -574,12 +574,47 @@ def test_failed_github_release_dates_not_persisted_but_empty_success_is(tmp_path
         assert fresh.latest == "v2.0.0"
 
 
-def test_unknown_nearest_project_floor_does_not_inherit_parent_floor(tmp_path, registry):
+@pytest.mark.parametrize("child_requirement", [None, "<3.13"])
+def test_unknown_nearest_project_floor_does_not_inherit_parent_floor(tmp_path, registry, child_requirement):
     root = project(tmp_path, [])
     root.write_text(root.read_text().replace('name = "demo"', 'name = "demo"\nrequires-python = ">=3.12"'))
     child = project(tmp_path / "child", ['demo-dep>=1.0; python_version < "3.13"'])
-    child.write_text(child.read_text().replace('name = "demo"', 'name = "demo"\nrequires-python = "<3.13"'))
+    if child_requirement is not None:
+        child.write_text(
+            child.read_text().replace('name = "demo"', f'name = "demo"\nrequires-python = "{child_requirement}"')
+        )
     before = child.read_bytes()
     assert invoke(tmp_path, "-r", "-w").exit_code == 0
     registry.assert_not_called()
     assert child.read_bytes() == before
+
+
+def test_child_without_python_requirement_uses_marker_floor(tmp_path, registry):
+    root = project(tmp_path, [])
+    root.write_text(root.read_text().replace('name = "demo"', 'name = "demo"\nrequires-python = ">=3.12"'))
+    child = project(tmp_path / "child", ['demo-dep>=1.0; sys_platform == "win32" and python_version >= "3.8"'])
+    data = metadata()
+    data["releases"]["1.0"][0]["requires_python"] = ">=3.8"
+    data["releases"]["2.0"][0]["requires_python"] = ">=3.12"
+    registry.return_value = data
+    before = child.read_bytes()
+    assert invoke(tmp_path, "-r", "-w").exit_code == 0
+    registry.assert_called_once()
+    assert child.read_bytes() == before
+
+
+@pytest.mark.parametrize("dates", [None, []])
+def test_github_release_date_failure_sets_check_error(tmp_path, registry, dates):
+    action = workflow(tmp_path)
+    original = action.read_bytes()
+    tags = [{"name": "v2.0.0", "commit": {"sha": "a" * 40}}]
+    with (
+        patch("taze.registries.github._request_tags", return_value=tags),
+        patch("taze.registries.github._request_json", return_value=dates),
+    ):
+        result = invoke(tmp_path, "--check", "--maturity-period", "7", "--json", "--all")
+    assert result.exit_code == (1 if dates is None else 0), result.output
+    entry = json.loads(result.stdout)[str(action)]["github-actions"][0]
+    assert entry["error"] is (dates is None)
+    assert entry["planned_target"] is None
+    assert action.read_bytes() == original

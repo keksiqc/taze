@@ -58,7 +58,7 @@ class Workspace:
 
     groups: Resolved = field(default_factory=dict)
     local_package_names: set[str] = field(default_factory=set)
-    project_python_requirements: dict[Path, str] = field(default_factory=dict)
+    project_python_requirements: dict[Path, str | None] = field(default_factory=dict)
     project_sources: dict[Path, SourcePolicy] = field(default_factory=dict)
     incomplete: bool = False
     invalid_source_config: bool = False
@@ -240,9 +240,8 @@ def _collect(root: Path, cfg: TazeConfig) -> Workspace:
             workspace.originals[path] = original
             projects[path] = data
             name = parse_project_name(path, data=data)
-            requirement = parse_requires_python(path, data=data)
-            if requirement:
-                workspace.project_python_requirements[path.parent] = requirement
+            # A project without a Python requirement still forms a boundary.
+            workspace.project_python_requirements[path.parent] = parse_requires_python(path, data=data)
             workspace.project_sources[path.parent] = source_policy(data)
         except (AttributeError, OSError, TypeError, ValueError):
             workspace.project_sources[path.parent] = SourcePolicy(custom_registry=True)
