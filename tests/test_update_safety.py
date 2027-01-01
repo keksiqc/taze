@@ -612,9 +612,33 @@ def test_github_release_date_failure_sets_check_error(tmp_path, registry, dates)
         patch("taze.registries.github._request_tags", return_value=tags),
         patch("taze.registries.github._request_json", return_value=dates),
     ):
-        result = invoke(tmp_path, "--check", "--maturity-period", "7", "--json", "--all")
+        result = invoke(tmp_path, "major", "--check", "--maturity-period", "7", "--json", "--all")
     assert result.exit_code == (1 if dates is None else 0), result.output
     entry = json.loads(result.stdout)[str(action)]["github-actions"][0]
     assert entry["error"] is (dates is None)
     assert entry["planned_target"] is None
     assert action.read_bytes() == original
+
+
+def test_github_exempt_update_does_not_need_release_dates(tmp_path, registry):
+    action = workflow(tmp_path, "steps:\n  - uses: owner/example@v1.0.0\n")
+    tags = [{"name": "v2.0.0", "commit": {"sha": "a" * 40}}]
+    with (
+        patch("taze.registries.github._request_tags", return_value=tags),
+        patch("taze.registries.github._release_dates", return_value=None) as dates,
+    ):
+        result = invoke(
+            tmp_path,
+            "major",
+            "--dry-run",
+            "--json",
+            "--maturity-period",
+            "7",
+            "--maturity-period-exclude",
+            "owner/example@2",
+        )
+    assert result.exit_code == 0, result.output
+    entry = json.loads(result.stdout)[str(action)]["github-actions"][0]
+    assert entry["error"] is False
+    assert entry["planned_target"] == "owner/example@v2.0.0"
+    dates.assert_not_called()
