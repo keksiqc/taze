@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gzip
 import json
 from datetime import date
 from unittest.mock import MagicMock, patch
@@ -30,8 +31,33 @@ def _mock_urlopen(data: dict):
     ctx = MagicMock()
     ctx.__enter__ = MagicMock(return_value=ctx)
     ctx.__exit__ = MagicMock(return_value=False)
+    ctx.headers = {}
     ctx.read = MagicMock(return_value=json.dumps(data).encode())
     return ctx
+
+
+def test_pypi_accepts_gzipped_metadata():
+    response = _mock_urlopen(FAKE_DATA)
+    response.headers = {"Content-Encoding": "gzip"}
+    response.read.return_value = gzip.compress(json.dumps(FAKE_DATA).encode())
+    with patch("urllib.request.urlopen", return_value=response) as urlopen:
+        result = fetch_pypi_info("requests")
+    assert result.latest == "2.0.0"
+    assert urlopen.call_args.args[0].get_header("Accept-encoding") == "gzip"
+
+
+@pytest.mark.parametrize("body", [b"not gzip", gzip.compress(b'{"info": {}}')[:-4]])
+def test_corrupt_gzip_is_retried_then_recovers(body):
+    broken = _mock_urlopen(FAKE_DATA)
+    broken.headers = {"Content-Encoding": "gzip"}
+    broken.read.return_value = body
+    with (
+        patch("urllib.request.urlopen", side_effect=[broken, _mock_urlopen(FAKE_DATA)]) as urlopen,
+        patch("time.sleep"),
+    ):
+        result = fetch_pypi_info("requests", retries=1)
+    assert result.latest == "2.0.0"
+    assert urlopen.call_count == 2
 
 
 class TestFetchPypiInfo:
