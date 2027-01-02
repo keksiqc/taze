@@ -1,11 +1,10 @@
-"""Typer command definition and configuration wiring."""
+"""Click command definition and configuration wiring."""
 
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Annotated
 
-import typer
+import click
 
 from taze import __version__
 from taze.config import ConfigError, TazeConfig, load_config, resolve_config
@@ -13,163 +12,102 @@ from taze.core.runner import run
 from taze.ui.display import console, error_console
 
 
-app = typer.Typer(
+@click.command(
     name="taze",
-    help="🥬 Keep your Python deps fresh",
-    add_completion=False,
-    rich_markup_mode="rich",
+    help="🥬 Keep your Python deps fresh\n\nMODE: default | major | minor | patch | latest | newest | stable | next",
     no_args_is_help=False,
+    context_settings={"show_default": True},
 )
-
-
-@app.command()
-def main(
-    context: typer.Context,
-    mode: Annotated[
-        str,
-        typer.Argument(
-            help=("Update mode: [dim]default | major | minor | patch | latest | newest | stable | next[/]"),
-            show_default=False,
-        ),
-    ] = "default",
-    cwd: Annotated[
-        Path | None,
-        typer.Option("--cwd", "-C", help="Working directory", show_default=False),
-    ] = None,
-    config: Annotated[
-        Path | None,
-        typer.Option("--config", help="Path to a taze.toml configuration file"),
-    ] = None,
-    force: Annotated[bool, typer.Option("--force", "-f", help="Bypass the local metadata cache")] = False,
-    write: Annotated[bool, typer.Option("--write", "-w", help="Write updates back to file")] = False,
-    dry_run: Annotated[
-        bool, typer.Option("--dry-run", help="Preview only, overriding all write and install settings")
-    ] = False,
-    install: Annotated[
-        bool,
-        typer.Option(
-            "--install",
-            "-i",
-            help="Install directly after bumping (implies [cyan]-w[/])",
-        ),
-    ] = False,
-    update: Annotated[
-        bool,
-        typer.Option("--update", "-u", help="Alias for [cyan]--install[/]"),
-    ] = False,
-    recursive: Annotated[
-        bool,
-        typer.Option(
-            "--recursive",
-            "-r",
-            help="Recursively search for pyproject.toml / requirements*.txt",
-        ),
-    ] = False,
-    ignore_paths: Annotated[
-        str | None,
-        typer.Option("--ignore-paths", help="Comma-separated glob paths to skip during recursive scans"),
-    ] = None,
-    ignore_other_workspaces: Annotated[
-        bool,
-        typer.Option(
-            "--ignore-other-workspaces/--include-other-workspaces",
-            help="Skip nested repositories and workspaces when scanning recursively",
-        ),
-    ] = True,
-    interactive: Annotated[
-        bool,
-        typer.Option(
-            "--interactive",
-            "-I",
-            help="Interactive mode — choose which packages to update",
-        ),
-    ] = False,
-    include: Annotated[
-        str | None,
-        typer.Option(
-            "--include",
-            "-n",
-            help="Only check these deps (comma-separated names or [dim]/regex/[/])",
-        ),
-    ] = None,
-    exclude: Annotated[
-        str | None,
-        typer.Option(
-            "--exclude",
-            "-x",
-            help="Skip these deps (comma-separated names or [dim]/regex/[/])",
-        ),
-    ] = None,
-    all_deps: Annotated[bool, typer.Option("--all", "-a", help="Show up-to-date packages too")] = False,
-    group: Annotated[
-        bool,
-        typer.Option("--group/--no-group", help="Group dependencies by source file on display"),
-    ] = True,
-    include_locked: Annotated[
-        bool,
-        typer.Option("--include-locked", "-l", help="Include exact (==) version pins"),
-    ] = False,
-    maturity_period: Annotated[
-        int,
-        typer.Option("--maturity-period", help="Wait this many days before accepting a new release"),
-    ] = 0,
-    maturity_period_exclude: Annotated[
-        str | None,
-        typer.Option("--maturity-period-exclude", help="Packages exempt from the maturity policy"),
-    ] = None,
-    sort: Annotated[
-        str | None,
-        typer.Option("--sort", help="Sort by: name-asc | name-desc | diff-asc | diff-desc"),
-    ] = "diff-asc",
-    fail_on_outdated: Annotated[
-        bool,
-        typer.Option(
-            "--fail-on-outdated",
-            "--check",
-            help="Exit with code 1 if outdated dependencies are found",
-        ),
-    ] = False,
-    silent: Annotated[bool, typer.Option("--silent", "-s", help="No output")] = False,
-    output_json: Annotated[bool, typer.Option("--json", help="Machine-readable JSON output")] = False,
-    github_actions: Annotated[
-        bool,
-        typer.Option(
-            "--github-actions/--no-github-actions",
-            help="Check versioned GitHub Actions references",
-        ),
-    ] = True,
-    github_actions_style: Annotated[
-        str,
-        typer.Option("--github-actions-style", help="Action write style: auto | tag | sha"),
-    ] = "auto",
-    github_actions_pin: Annotated[
-        bool,
-        typer.Option(
-            "--github-actions-pin",
-            help="Pin GitHub Actions to their commit SHA even if already up to date (implies sha style)",
-        ),
-    ] = False,
-    version: Annotated[
-        bool,
-        typer.Option("--version", "-v", help="Show version and exit", is_eager=True),
-    ] = False,
-    concurrency: Annotated[
-        int,
-        typer.Option("--concurrency", help="Number of concurrent registry requests"),
-    ] = 10,
-    request_timeout: Annotated[
-        float,
-        typer.Option("--request-timeout", help="Registry request timeout in seconds"),
-    ] = 10.0,
-    retries: Annotated[
-        int,
-        typer.Option("--retry", help="Retries after a failed registry request"),
-    ] = 2,
-    no_retry: Annotated[bool, typer.Option("--no-retry", help="Disable registry retries")] = False,
+@click.argument("mode", default="default", required=False, metavar="[MODE]")
+@click.option(
+    "--cwd", "-C", type=click.Path(path_type=Path), default=None, show_default=False, help="Working directory"
+)
+@click.option("--config", type=click.Path(path_type=Path), default=None, help="Path to a taze.toml configuration file")
+@click.option("--force", "-f", is_flag=True, default=False, help="Bypass the local metadata cache")
+@click.option("--write", "-w", is_flag=True, default=False, help="Write updates back to file")
+@click.option("--dry-run", is_flag=True, default=False, help="Preview only, overriding all write and install settings")
+@click.option("--install", "-i", is_flag=True, default=False, help="Install directly after bumping (implies -w)")
+@click.option("--update", "-u", is_flag=True, default=False, help="Alias for --install")
+@click.option(
+    "--recursive", "-r", is_flag=True, default=False, help="Recursively search for pyproject.toml / requirements*.txt"
+)
+@click.option("--ignore-paths", default=None, help="Comma-separated glob paths to skip during recursive scans")
+@click.option(
+    "--ignore-other-workspaces/--include-other-workspaces",
+    default=True,
+    help="Skip nested repositories and workspaces when scanning recursively",
+)
+@click.option(
+    "--interactive", "-I", is_flag=True, default=False, help="Interactive mode — choose which packages to update"
+)
+@click.option("--include", "-n", default=None, help="Only check these deps (comma-separated names or /regex/)")
+@click.option("--exclude", "-x", default=None, help="Skip these deps (comma-separated names or /regex/)")
+@click.option("--all", "-a", "all_deps", is_flag=True, default=False, help="Show up-to-date packages too")
+@click.option("--group/--no-group", default=True, help="Group dependencies by source file on display")
+@click.option("--include-locked", "-l", is_flag=True, default=False, help="Include exact (==) version pins")
+@click.option("--maturity-period", type=int, default=0, help="Wait this many days before accepting a new release")
+@click.option("--maturity-period-exclude", default=None, help="Packages exempt from the maturity policy")
+@click.option("--sort", default="diff-asc", help="Sort by: name-asc | name-desc | diff-asc | diff-desc")
+@click.option(
+    "--fail-on-outdated",
+    "--check",
+    is_flag=True,
+    default=False,
+    help="Exit with code 1 if outdated dependencies are found",
+)
+@click.option("--silent", "-s", is_flag=True, default=False, help="No output")
+@click.option("--json", "output_json", is_flag=True, default=False, help="Machine-readable JSON output")
+@click.option("--github-actions/--no-github-actions", default=True, help="Check versioned GitHub Actions references")
+@click.option("--github-actions-style", default="auto", help="Action write style: auto | tag | sha")
+@click.option(
+    "--github-actions-pin",
+    is_flag=True,
+    default=False,
+    help="Pin GitHub Actions to their commit SHA even if already up to date (implies sha style)",
+)
+@click.option("--version", "-v", is_flag=True, default=False, is_eager=True, help="Show version and exit")
+@click.option("--concurrency", type=int, default=10, help="Number of concurrent registry requests")
+@click.option("--request-timeout", type=float, default=10.0, help="Registry request timeout in seconds")
+@click.option("--retry", "retries", type=int, default=2, help="Retries after a failed registry request")
+@click.option("--no-retry", is_flag=True, default=False, help="Disable registry retries")
+@click.pass_context
+def app(
+    context: click.Context,
+    mode: str,
+    cwd: Path | None,
+    config: Path | None,
+    force: bool,
+    write: bool,
+    dry_run: bool,
+    install: bool,
+    update: bool,
+    recursive: bool,
+    ignore_paths: str | None,
+    ignore_other_workspaces: bool,
+    interactive: bool,
+    include: str | None,
+    exclude: str | None,
+    all_deps: bool,
+    group: bool,
+    include_locked: bool,
+    maturity_period: int,
+    maturity_period_exclude: str | None,
+    sort: str | None,
+    fail_on_outdated: bool,
+    silent: bool,
+    output_json: bool,
+    github_actions: bool,
+    github_actions_style: str,
+    github_actions_pin: bool,
+    version: bool,
+    concurrency: int,
+    request_timeout: float,
+    retries: int,
+    no_retry: bool,
 ) -> None:
     if version:
         console.print(f"taze/{__version__}")
-        raise typer.Exit(0)
+        raise click.exceptions.Exit(0)
 
     root = (cwd or Path()).resolve()
     config_path = (root / config).resolve() if config and not config.is_absolute() else config
@@ -177,7 +115,7 @@ def main(
         project_config = load_config(root, config_path)
     except ConfigError as error:
         error_console.print(f"[red]✗[/]  Invalid configuration: {error}")
-        raise typer.Exit(1) from error
+        raise click.exceptions.Exit(1) from error
 
     cli_config = TazeConfig(
         mode=mode,

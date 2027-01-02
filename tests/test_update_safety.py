@@ -8,8 +8,8 @@ from datetime import UTC, datetime
 from unittest.mock import patch
 
 import pytest
+from click.testing import CliRunner
 from packaging.version import Version
-from typer.testing import CliRunner
 
 from taze.core.plan import plan_updates
 from taze.io.cache import RegistryCache

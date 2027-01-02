@@ -14,7 +14,6 @@ uv_venv_auto = "create|source"
 enter = [
   "uv sync --locked",
   "uv run --locked prek install",
-  "uvx library-skills -s typer -y",
 ]
 
 [tasks.fix]
