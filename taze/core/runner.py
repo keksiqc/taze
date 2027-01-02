@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, NoReturn
 
-import typer
+import click
 from packaging.version import Version
 from rich.progress import BarColumn, MofNCompleteColumn, Progress, TextColumn, TimeElapsedColumn
 from rich.prompt import Confirm
@@ -183,9 +183,9 @@ def run(root: Path, cfg: TazeConfig, *, no_retry: bool = False) -> None:
             _install(directory, command, silent=cfg.silent, json_output=cfg.output_json)
         _report_unhandled_requirements(installation, silent=cfg.silent)
         if installation.unhandled_requirements:
-            raise typer.Exit(1)
+            raise click.exceptions.Exit(1)
     if workspace.invalid_source_config:
-        raise typer.Exit(1)
+        raise click.exceptions.Exit(1)
     _exit(cfg, total_outdated + errors + workspace.incomplete)
 
 
@@ -288,7 +288,7 @@ def _collect(root: Path, cfg: TazeConfig) -> Workspace:
             }
 
     if not workspace.groups:
-        raise typer.Exit(1)
+        raise click.exceptions.Exit(1)
     return workspace
 
 
@@ -391,11 +391,11 @@ def _install(directory: Path, command: list[str], *, silent: bool, json_output: 
 def _fail(message: str, *, silent: bool = False, code: int = 1) -> NoReturn:
     if not silent:
         error_console.print(f"[red]✗[/]  {message}")
-    raise typer.Exit(code)
+    raise click.exceptions.Exit(code)
 
 
 def _exit(cfg: TazeConfig, total_outdated: int) -> NoReturn:
-    raise typer.Exit(1 if (cfg.fail_on_outdated and total_outdated) else 0)
+    raise click.exceptions.Exit(1 if (cfg.fail_on_outdated and total_outdated) else 0)
 
 
 def _flatten(groups: FileGroups) -> list[DepInfo]:

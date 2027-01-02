@@ -4,7 +4,7 @@ import json
 from unittest.mock import patch
 
 import pytest
-from typer.testing import CliRunner
+from click.testing import CliRunner
 
 from taze import __version__
 from taze.main import app
@@ -70,6 +70,83 @@ def test_cli_version() -> None:
     result = CliRunner().invoke(app, ["--version"])
     assert result.exit_code == 0
     assert result.stdout.strip() == f"taze/{__version__}"
+
+
+def test_cli_help_and_version_do_not_load_configuration(tmp_path) -> None:
+    (tmp_path / "taze.toml").write_text("invalid = = true")
+    for flag in ("--help", "-v"):
+        result = CliRunner().invoke(app, ["-C", str(tmp_path), flag])
+        assert result.exit_code == 0, result.output
+        assert "Invalid configuration" not in result.output
+        if flag == "--help":
+            assert "[MODE]" in result.stdout
+            assert "--dry-run" in result.stdout
+        else:
+            assert result.stdout.strip() == f"taze/{__version__}"
+
+
+def test_cli_preserves_defaults_and_config_precedence(tmp_path, monkeypatch) -> None:
+    (tmp_path / "pyproject.toml").write_text("[tool.taze]\nmode = 'minor'\nconcurrency = 4\n")
+    (tmp_path / "custom.toml").write_text(
+        "mode = 'patch'\nconcurrency = 7\ngroup = false\ngithub_actions = false\n"
+        "ignore_other_workspaces = false\nretries = 5\n"
+    )
+    monkeypatch.setenv("TAZE_CONCURRENCY", "9")
+    with patch("taze.main.run") as run:
+        result = CliRunner().invoke(app, ["-C", str(tmp_path), "--config", "custom.toml"])
+        assert result.exit_code == 0, result.output
+        root, cfg = run.call_args.args
+        assert root == tmp_path.resolve()
+        assert (cfg.mode, cfg.concurrency, cfg.retries) == ("patch", 9, 5)
+        assert not cfg.group and not cfg.github_actions and not cfg.ignore_other_workspaces
+
+        # Explicit flags equal to CLI defaults must still override config.
+        result = CliRunner().invoke(
+            app,
+            [
+                "default",
+                "-C",
+                str(tmp_path),
+                "--config",
+                "custom.toml",
+                "--concurrency",
+                "10",
+                "--retry",
+                "2",
+                "--group",
+                "--github-actions",
+                "--ignore-other-workspaces",
+                "-a",
+                "--json",
+                "--check",
+            ],
+        )
+        assert result.exit_code == 0, result.output
+        _, cfg = run.call_args.args
+        assert (cfg.mode, cfg.concurrency, cfg.retries) == ("default", 10, 2)
+        assert cfg.group and cfg.github_actions and cfg.ignore_other_workspaces
+        assert cfg.all_deps and cfg.output_json and cfg.fail_on_outdated
+
+
+def test_cli_negative_flags_override_configuration(tmp_path) -> None:
+    (tmp_path / "taze.toml").write_text("group = true\ngithub_actions = true\nignore_other_workspaces = true\n")
+    with patch("taze.main.run") as run:
+        result = CliRunner().invoke(
+            app, ["-C", str(tmp_path), "--no-group", "--no-github-actions", "--include-other-workspaces", "--no-retry"]
+        )
+        assert result.exit_code == 0, result.output
+        _, cfg = run.call_args.args
+        assert not cfg.group and not cfg.github_actions and not cfg.ignore_other_workspaces
+        assert run.call_args.kwargs == {"no_retry": True}
+
+
+@pytest.mark.parametrize("args", [["--concurrency", "many"], ["--request-timeout", "bad"], ["--unknown"]])
+def test_cli_parser_errors_exit_two(project, args) -> None:
+    with patch("taze.main.run") as run:
+        result = CliRunner().invoke(app, ["-C", str(project), *args])
+        assert result.exit_code == 2
+        assert result.stderr
+        run.assert_not_called()
 
 
 @pytest.mark.parametrize(

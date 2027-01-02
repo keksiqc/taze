@@ -16,7 +16,7 @@ from taze.versioning import normalize_name
 
 
 if TYPE_CHECKING:
-    import typer
+    import click
 
 
 class ConfigError(ValueError):
@@ -167,7 +167,7 @@ def _toml_table_header(path: Path) -> tuple[str, ...]:
     return ("taze",) if isinstance(data.get("taze"), dict) else ()
 
 
-def resolve_config(context: typer.Context, cli: TazeConfig, overrides: dict[str, Any]) -> TazeConfig:
+def resolve_config(context: click.Context, cli: TazeConfig, overrides: dict[str, Any]) -> TazeConfig:
     """Layer project-file settings under explicit CLI flags: CLI flag > config file > CLI default."""
     changes: dict[str, Any] = {}
     for name, value in overrides.items():
