@@ -156,6 +156,14 @@ class Resolution(NamedTuple):
         info.fetch_error = self.latest is None
 
 
+class ResolutionGroup(NamedTuple):
+    """One group of declarations with its own project's Python compatibility."""
+
+    infos: Sequence[DepInfo]
+    python_version: Version | None = None
+    python_requirement: str | None = None
+
+
 def resolve_deps(
     infos: Sequence[DepInfo],
     policy: ResolvePolicy,
@@ -165,29 +173,46 @@ def resolve_deps(
     python_requirement: str | None = None,
     on_progress: Callable[[int], None] | None = None,
 ) -> list[DepInfo]:
-    """Filter ``infos`` by the policy, then fetch registry metadata for the rest concurrently."""
-    selected: list[DepInfo] = []
-    targets: dict[int, Version | None] = {}
-    for info in infos:
-        if not policy.wants(info):
-            continue
-        allowed, target = (
-            (True, python_version)
-            if info.source == "github-actions"
-            else conditional_python_target(info.raw, python_version, python_requirement)
-        )
-        if allowed:
-            selected.append(info)
-            targets[id(info)] = target
-    if on_progress is not None and len(selected) < len(infos):
-        on_progress(len(infos) - len(selected))
-    if not selected:
-        return selected
+    """Resolve a single dependency group."""
+    return resolve_groups(
+        [ResolutionGroup(infos, python_version, python_requirement)], policy, cache=cache, on_progress=on_progress
+    )[0]
+
+
+def resolve_groups(
+    groups: Sequence[ResolutionGroup],
+    policy: ResolvePolicy,
+    *,
+    cache: Cache | None = None,
+    on_progress: Callable[[int], None] | None = None,
+) -> list[list[DepInfo]]:
+    """Resolve a scan with one bounded pool, preserving group and declaration order."""
+    selected_groups: list[list[DepInfo]] = []
+    jobs: list[tuple[DepInfo, Version | None]] = []
+    for group in groups:
+        selected: list[DepInfo] = []
+        for info in group.infos:
+            if not policy.wants(info):
+                continue
+            allowed, target = (
+                (True, group.python_version)
+                if info.source == "github-actions"
+                else conditional_python_target(info.raw, group.python_version, group.python_requirement)
+            )
+            if allowed:
+                selected.append(info)
+                jobs.append((info, target))
+        selected_groups.append(selected)
+        if on_progress is not None and len(selected) < len(group.infos):
+            on_progress(len(group.infos) - len(selected))
+
+    if not jobs:
+        return selected_groups
 
     with ThreadPoolExecutor(max_workers=max(1, policy.concurrency)) as pool:
         futures = {
-            pool.submit(_fetch_resolution, info, policy, cache=cache, python_version=targets[id(info)]): info
-            for info in selected
+            pool.submit(_fetch_resolution, info, policy, cache=cache, python_version=target): info
+            for info, target in jobs
         }
         for future in as_completed(futures):
             info = futures[future]
@@ -199,7 +224,7 @@ def resolve_deps(
             if on_progress is not None:
                 on_progress(1)
 
-    return selected
+    return selected_groups
 
 
 def _fetch_resolution(

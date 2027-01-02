@@ -15,7 +15,7 @@ from rich.prompt import Confirm
 
 from taze.config import TazeConfig
 from taze.core.plan import plan_updates
-from taze.core.resolution import ResolvePolicy, resolve_deps
+from taze.core.resolution import ResolutionGroup, ResolvePolicy, resolve_groups
 from taze.io.actions import is_action_file, parse_actions
 from taze.io.cache import load_cache, save_cache
 from taze.io.discovery import discover_files
@@ -303,7 +303,15 @@ def _parse_file(path: Path, *, data: dict[str, Any] | None = None) -> FileGroups
 
 def _resolve(workspace: Workspace, policy: ResolvePolicy, cfg: TazeConfig) -> Resolved:
     cache = load_cache(force=cfg.force)
-    resolved: Resolved = {}
+    resolved: Resolved = {path: {} for path in workspace.groups}
+    keys: list[tuple[Path, str]] = []
+    batches: list[ResolutionGroup] = []
+    for path, groups in workspace.groups.items():
+        python_version = workspace.python_for(path)
+        python_requirement = workspace.python_requirement_for(path)
+        for label, infos in groups.items():
+            keys.append((path, label))
+            batches.append(ResolutionGroup(infos, python_version, python_requirement))
     with Progress(
         TextColumn("[dim]Checking packages on registries…[/]"),
         BarColumn(),
@@ -314,18 +322,11 @@ def _resolve(workspace: Workspace, policy: ResolvePolicy, cfg: TazeConfig) -> Re
         disable=cfg.silent or cfg.output_json,
     ) as progress:
         task_id = progress.add_task("checking", total=workspace.package_count)
-        for path, groups in workspace.groups.items():
-            resolved[path] = {
-                label: resolve_deps(
-                    infos,
-                    policy,
-                    cache=cache,
-                    python_version=workspace.python_for(path),
-                    python_requirement=workspace.python_requirement_for(path),
-                    on_progress=lambda n: progress.update(task_id, advance=n),
-                )
-                for label, infos in groups.items()
-            }
+        results = resolve_groups(
+            batches, policy, cache=cache, on_progress=lambda n: progress.update(task_id, advance=n)
+        )
+        for (path, label), infos in zip(keys, results, strict=True):
+            resolved[path][label] = infos
     save_cache(cache)
     if github.rate_limit_hit and not cfg.silent:
         error_console.print(
