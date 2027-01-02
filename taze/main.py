@@ -7,9 +7,6 @@ from pathlib import Path
 import click
 
 from taze import __version__
-from taze.config import ConfigError, TazeConfig, load_config, resolve_config
-from taze.core.runner import run
-from taze.ui.display import console, error_console
 
 
 @click.command(
@@ -110,14 +107,19 @@ def app(
     no_retry: bool,
 ) -> None:
     if version:
-        console.print(f"taze/{__version__}")
+        click.echo(f"taze/{__version__}")
         raise click.exceptions.Exit(0)
+
+    # Help and version must not import registries, TOML writers, or Rich.
+    from taze.config import ConfigError, TazeConfig, load_config, resolve_config
 
     root = (cwd or Path()).resolve()
     config_path = (root / config).resolve() if config and not config.is_absolute() else config
     try:
         project_config = load_config(root, config_path)
     except ConfigError as error:
+        from taze.ui.display import error_console
+
         error_console.print(f"[red]✗[/]  Invalid configuration: {error}")
         raise click.exceptions.Exit(1) from error
 
@@ -150,6 +152,8 @@ def app(
         update=update,
         force=force,
     )
+    from taze.core.runner import run
+
     run(root, resolve_config(context, cli_config, project_config), no_retry=no_retry)
 
 
