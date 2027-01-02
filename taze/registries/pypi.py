@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import gzip
 import re
 import sys
 import time
 import urllib.parse
 import urllib.request
+import zlib
 from collections.abc import MutableMapping
 from datetime import UTC, date, datetime
 from typing import Any, NamedTuple
@@ -156,13 +158,24 @@ def fetch_pypi_info(
 def _request(package: str, *, timeout: float, retries: int) -> dict | None:
     encoded = urllib.parse.quote(package, safe="")
     url = f"https://pypi.org/pypi/{encoded}/json"
-    req = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
+    req = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT, "Accept-Encoding": "gzip"})
     for attempt in range(retries + 1):
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                parsed = msgspec.json.decode(resp.read(), type=_PypiResponse, strict=False)
+                body = resp.read()
+                if resp.headers.get("Content-Encoding", "").strip().lower() == "gzip":
+                    body = gzip.decompress(body)
+                parsed = msgspec.json.decode(body, type=_PypiResponse, strict=False)
             return _slim(parsed)
-        except (URLError, OSError, ValueError, msgspec.DecodeError, msgspec.ValidationError) as error:
+        except (
+            URLError,
+            OSError,
+            EOFError,
+            ValueError,
+            zlib.error,
+            msgspec.DecodeError,
+            msgspec.ValidationError,
+        ) as error:
             delay = retry_delay(error, attempt)
             if delay is None or attempt >= retries:
                 return None
