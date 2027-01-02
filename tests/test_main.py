@@ -75,7 +75,9 @@ def test_cli_version() -> None:
 
 
 @pytest.mark.parametrize("flag", ["--help", "--version"])
-def test_info_commands_skip_heavy_imports(flag) -> None:
+@pytest.mark.parametrize("encoding", ["utf-8", "cp1252", "ascii"])
+def test_info_commands_skip_heavy_imports(flag, encoding, monkeypatch) -> None:
+    monkeypatch.setenv("PYTHONIOENCODING", encoding)
     script = (
         "import sys; from taze.main import app; "
         "app.main([sys.argv[1]], standalone_mode=False); "
@@ -83,7 +85,7 @@ def test_info_commands_skip_heavy_imports(flag) -> None:
         "assert 'taze.core.runner' not in sys.modules; "
         "assert 'taze.registries.pypi' not in sys.modules"
     )
-    result = subprocess.run([sys.executable, "-c", script, flag], check=False, capture_output=True, text=True)
+    result = subprocess.run([sys.executable, "-c", script, flag], check=False, capture_output=True, encoding=encoding)
     assert result.returncode == 0, result.stderr
 
 

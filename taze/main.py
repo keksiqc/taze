@@ -11,7 +11,7 @@ from taze import __version__
 
 @click.command(
     name="taze",
-    help="🥬 Keep your Python deps fresh\n\nMODE: default | major | minor | patch | latest | newest | stable | next",
+    help="Keep your Python deps fresh\n\nMODE: default | major | minor | patch | latest | newest | stable | next",
     no_args_is_help=False,
     context_settings={"show_default": True},
 )
@@ -35,7 +35,7 @@ from taze import __version__
     help="Skip nested repositories and workspaces when scanning recursively",
 )
 @click.option(
-    "--interactive", "-I", is_flag=True, default=False, help="Interactive mode — choose which packages to update"
+    "--interactive", "-I", is_flag=True, default=False, help="Interactive mode - choose which packages to update"
 )
 @click.option("--include", "-n", default=None, help="Only check these deps (comma-separated names or /regex/)")
 @click.option("--exclude", "-x", default=None, help="Skip these deps (comma-separated names or /regex/)")
