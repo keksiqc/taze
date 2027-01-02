@@ -222,7 +222,7 @@ def _collect(root: Path, cfg: TazeConfig) -> Workspace:
         recursive=cfg.recursive,
         ignore_paths=_path_patterns(cfg.ignore_paths),
         ignore_other_workspaces=cfg.ignore_other_workspaces,
-        github_actions=cfg.github_actions,
+        github_actions=cfg.github_actions if cfg.github_actions is not None else cfg.github_actions_pin,
     )
     if not files:
         _fail(f"No supported dependency files found in {root}", silent=cfg.silent)
