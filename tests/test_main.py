@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from unittest.mock import patch
 
 import pytest
@@ -72,6 +74,19 @@ def test_cli_version() -> None:
     assert result.stdout.strip() == f"taze/{__version__}"
 
 
+@pytest.mark.parametrize("flag", ["--help", "--version"])
+def test_info_commands_skip_heavy_imports(flag) -> None:
+    script = (
+        "import sys; from taze.main import app; "
+        "app.main([sys.argv[1]], standalone_mode=False); "
+        "assert 'rich' not in sys.modules; "
+        "assert 'taze.core.runner' not in sys.modules; "
+        "assert 'taze.registries.pypi' not in sys.modules"
+    )
+    result = subprocess.run([sys.executable, "-c", script, flag], check=False, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+
+
 def test_cli_help_and_version_do_not_load_configuration(tmp_path) -> None:
     (tmp_path / "taze.toml").write_text("invalid = = true")
     for flag in ("--help", "-v"):
@@ -92,7 +107,7 @@ def test_cli_preserves_defaults_and_config_precedence(tmp_path, monkeypatch) -> 
         "ignore_other_workspaces = false\nretries = 5\n"
     )
     monkeypatch.setenv("TAZE_CONCURRENCY", "9")
-    with patch("taze.main.run") as run:
+    with patch("taze.core.runner.run") as run:
         result = CliRunner().invoke(app, ["-C", str(tmp_path), "--config", "custom.toml"])
         assert result.exit_code == 0, result.output
         root, cfg = run.call_args.args
@@ -130,7 +145,7 @@ def test_cli_preserves_defaults_and_config_precedence(tmp_path, monkeypatch) -> 
 
 def test_cli_negative_flags_override_configuration(tmp_path) -> None:
     (tmp_path / "taze.toml").write_text("group = true\ngithub_actions = true\nignore_other_workspaces = true\n")
-    with patch("taze.main.run") as run:
+    with patch("taze.core.runner.run") as run:
         result = CliRunner().invoke(
             app, ["-C", str(tmp_path), "--no-group", "--no-github-actions", "--include-other-workspaces", "--no-retry"]
         )
@@ -142,7 +157,7 @@ def test_cli_negative_flags_override_configuration(tmp_path) -> None:
 
 @pytest.mark.parametrize("args", [["--concurrency", "many"], ["--request-timeout", "bad"], ["--unknown"]])
 def test_cli_parser_errors_exit_two(project, args) -> None:
-    with patch("taze.main.run") as run:
+    with patch("taze.core.runner.run") as run:
         result = CliRunner().invoke(app, ["-C", str(project), *args])
         assert result.exit_code == 2
         assert result.stderr
