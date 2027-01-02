@@ -44,3 +44,19 @@ class TestDiscoverFiles:
         (nested / ".git").mkdir()
         found = discover_files(tmp_path, recursive=True, ignore_other_workspaces=False)
         assert {p.parent for p in found} == {tmp_path, nested}
+
+    def test_actions_discovery_is_opt_in(self, tmp_path) -> None:
+        _project(tmp_path)
+        workflows = tmp_path / ".github" / "workflows"
+        workflows.mkdir(parents=True)
+        workflow = workflows / "ci.yml"
+        workflow.touch()
+        action = tmp_path / "action.yaml"
+        action.touch()
+        for recursive in (False, True):
+            assert discover_files(tmp_path, recursive=recursive) == [tmp_path / "pyproject.toml"]
+            assert set(discover_files(tmp_path, recursive=recursive, github_actions=True)) == {
+                tmp_path / "pyproject.toml",
+                workflow,
+                action,
+            }

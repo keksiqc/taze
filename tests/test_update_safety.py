@@ -87,6 +87,57 @@ def test_group_include_does_not_shift_source_indices(tmp_path, registry):
     assert tomllib.loads(path.read_text())["dependency-groups"]["dev"] == [{"include-group": "base"}, "demo-dep>=2.0"]
 
 
+def test_github_actions_ignored_by_default_even_on_write(tmp_path, registry):
+    path = project(tmp_path, ["demo-dep>=1.0"])
+    action = workflow(tmp_path)
+    original = action.read_bytes()
+    with patch("taze.core.resolution.fetch_github_action_info") as lookup:
+        result = invoke(tmp_path, "major", "--json", "-w")
+    assert result.exit_code == 0, result.output
+    lookup.assert_not_called()
+    assert action.read_bytes() == original
+    assert str(action) not in json.loads(result.stdout)
+    assert "demo-dep>=2.0" in path.read_text()
+
+
+@pytest.mark.parametrize("method", ["flag", "config", "env"])
+def test_actions_opt_in(tmp_path, registry, monkeypatch, method):
+    action = workflow(tmp_path)
+    args = ["major", "--json", "-w"]
+    if method == "flag":
+        args.append("--github-actions")
+    elif method == "config":
+        (tmp_path / "taze.toml").write_text("github_actions = true\n")
+    else:
+        monkeypatch.setenv("TAZE_GITHUB_ACTIONS", "true")
+    with patch(
+        "taze.core.resolution.fetch_github_action_info", return_value=ActionResolution("v2", None, None, "a" * 40)
+    ) as lookup:
+        result = invoke(tmp_path, *args)
+    assert result.exit_code == 0, result.output
+    lookup.assert_called_once()
+    assert action.read_text().endswith("owner/example@v2\n")
+
+
+@pytest.mark.parametrize("disable", ["flag", "config", "env"])
+def test_explicit_actions_disable_overrides_pin_opt_in(tmp_path, registry, monkeypatch, disable):
+    project(tmp_path, ["demo-dep>=1.0"], "[tool.taze]\ngithub_actions_pin = true\n")
+    action = workflow(tmp_path)
+    original = action.read_bytes()
+    args = ["--github-actions-pin", "-w", "--json"]
+    if disable == "flag":
+        args.append("--no-github-actions")
+    elif disable == "config":
+        (tmp_path / "taze.toml").write_text("github_actions = false\n")
+    else:
+        monkeypatch.setenv("TAZE_GITHUB_ACTIONS", "false")
+    with patch("taze.core.resolution.fetch_github_action_info") as lookup:
+        result = invoke(tmp_path, *args)
+    assert result.exit_code == 0, result.output
+    lookup.assert_not_called()
+    assert action.read_bytes() == original
+
+
 def test_pin_only_does_not_write_python_and_json_reports_pin(tmp_path, registry):
     path = project(tmp_path, ["demo-dep>=1.0"], "[tool.taze]\ngithub_actions_pin = true\n")
     action = workflow(tmp_path)
@@ -612,7 +663,7 @@ def test_github_release_date_failure_sets_check_error(tmp_path, registry, dates)
         patch("taze.registries.github._request_tags", return_value=tags),
         patch("taze.registries.github._request_json", return_value=dates),
     ):
-        result = invoke(tmp_path, "major", "--check", "--maturity-period", "7", "--json", "--all")
+        result = invoke(tmp_path, "major", "--github-actions", "--check", "--maturity-period", "7", "--json", "--all")
     assert result.exit_code == (1 if dates is None else 0), result.output
     entry = json.loads(result.stdout)[str(action)]["github-actions"][0]
     assert entry["error"] is (dates is None)
@@ -636,6 +687,7 @@ def test_github_exempt_update_does_not_need_release_dates(tmp_path, registry):
             "7",
             "--maturity-period-exclude",
             "owner/example@2",
+            "--github-actions",
         )
     assert result.exit_code == 0, result.output
     entry = json.loads(result.stdout)[str(action)]["github-actions"][0]

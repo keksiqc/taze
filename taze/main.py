@@ -57,13 +57,17 @@ from taze.ui.display import console, error_console
 )
 @click.option("--silent", "-s", is_flag=True, default=False, help="No output")
 @click.option("--json", "output_json", is_flag=True, default=False, help="Machine-readable JSON output")
-@click.option("--github-actions/--no-github-actions", default=True, help="Check versioned GitHub Actions references")
+@click.option(
+    "--github-actions/--no-github-actions",
+    default=None,
+    help="Opt in to checking versioned GitHub Actions references (off by default)",
+)
 @click.option("--github-actions-style", default="auto", help="Action write style: auto | tag | sha")
 @click.option(
     "--github-actions-pin",
     is_flag=True,
     default=False,
-    help="Pin GitHub Actions to their commit SHA even if already up to date (implies sha style)",
+    help="Pin GitHub Actions to their commit SHA even if already up to date (opts in and implies sha style)",
 )
 @click.option("--version", "-v", is_flag=True, default=False, is_eager=True, help="Show version and exit")
 @click.option("--concurrency", type=int, default=10, help="Number of concurrent registry requests")
@@ -96,7 +100,7 @@ def app(
     fail_on_outdated: bool,
     silent: bool,
     output_json: bool,
-    github_actions: bool,
+    github_actions: bool | None,
     github_actions_style: str,
     github_actions_pin: bool,
     version: bool,

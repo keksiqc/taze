@@ -35,7 +35,7 @@ def discover_files(
     recursive: bool = False,
     ignore_paths: tuple[str, ...] = (),
     ignore_other_workspaces: bool = True,
-    github_actions: bool = True,
+    github_actions: bool = False,
 ) -> list[Path]:
     """Find supported dependency files, without descending into ignored workspaces."""
     root = root.resolve()
@@ -62,7 +62,7 @@ def discover_files(
     )
 
 
-def _files_in(directory: Path, *, github_actions: bool = True) -> list[Path]:
+def _files_in(directory: Path, *, github_actions: bool) -> list[Path]:
     files: list[Path] = []
     pyproject = directory / "pyproject.toml"
     if pyproject.is_file():

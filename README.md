@@ -18,7 +18,7 @@ Inspired by [taze](https://github.com/antfu-collective/taze), this is the Python
 - Recursive monorepo scanning (`-r`)
 - Pre-release support (`newest` / `next` mode)
 - Regex/glob filtering for include / exclude, including version selectors such as `requests@2`
-- Checks GitHub Actions refs with tag or SHA-preserving writes
+- Optional GitHub Actions ref checks with tag or SHA-preserving writes
 - JSON output for agents and CI, with optional fail-on-outdated status
 - Safe PEP 440 range resolution, a local TTL cache, maturity periods, and per-package policies
 
@@ -135,11 +135,11 @@ taze --dry-run --json
       --request-timeout <s>
                             Registry request timeout in seconds
       --github-actions/--no-github-actions
-                            Check workflow and composite-action references
+                            Check workflow and composite-action references (off by default)
       --github-actions-style <auto|tag|sha>
                             Preserve or choose action reference style
       --github-actions-pin  Pin GitHub Actions to their commit SHA even if
-                            already up to date (implies sha style, actions only)
+                            already up to date (opts in, implies sha style, actions only)
 ```
 
 ---
@@ -178,7 +178,7 @@ The age columns show how old the **current** pinned version is and how recently 
 | `pyproject.toml`    | `[tool.pdm.dev-dependencies.*]`     |
 | `pyproject.toml`    | `[tool.hatch.envs.*.dependencies]`  |
 | `requirements*.txt` | Standard pip format                 |
-| `.github/workflows/*.yml` / `action.yml` | Versioned `uses:` refs |
+| `.github/workflows/*.yml` / `action.yml` | Versioned `uses:` refs (opt-in) |
 
 ---
 
@@ -228,6 +228,12 @@ Taze queries public PyPI only. Direct URLs and explicit uv/Poetry sources are
 skipped. When a known configuration or requirements file specifies a non-PyPI
 default or non-explicit registry, the affected Python declarations are skipped
 rather than guessed against PyPI. Private registries are not supported.
+
+GitHub Actions checks are off by default. Opt in with `--github-actions`,
+`github_actions = true` in your configuration, or `TAZE_GITHUB_ACTIONS=true`.
+An explicit pin request (`--github-actions-pin` or `github_actions_pin = true`)
+also opts in unless Actions are explicitly disabled (for example, with
+`--no-github-actions`).
 
 GitHub Actions use the GitHub REST API. Set `GITHUB_TOKEN` or `GH_TOKEN` to avoid
 unauthenticated API limits. Branch refs, local actions, Docker actions, and
