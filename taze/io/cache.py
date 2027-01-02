@@ -35,6 +35,11 @@ class RegistryCache(dict[str, Any]):
         super().__setitem__(key, value)
         self.fetched_at[key] = time.time()
 
+    @property
+    def has_updates(self) -> bool:
+        """Whether this scan successfully fetched fresh registry metadata."""
+        return bool(self._fetched - self._failed)
+
     def get_or_fetch(self, key: str, loader: Callable[[], Any], *, force: bool = False) -> Any:
         """Fetch each metadata key at most once in a scan, even across workers."""
         with self._guard:
