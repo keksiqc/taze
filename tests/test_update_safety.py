@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import tomllib
 from datetime import UTC, datetime
+from threading import Barrier
 from unittest.mock import patch
 
 import pytest
@@ -17,7 +18,7 @@ from taze.io.parsers import parse_pyproject_deps, parse_requirements
 from taze.io.writers import write_pyproject_updates
 from taze.main import app
 from taze.registries.github import ActionResolution, fetch_github_action_info
-from taze.registries.pypi import fetch_pypi_info, minimum_python
+from taze.registries.pypi import PypiResolution, fetch_pypi_info, minimum_python
 
 
 def metadata(latest="2.0"):
@@ -694,3 +695,28 @@ def test_github_exempt_update_does_not_need_release_dates(tmp_path, registry):
     assert entry["error"] is False
     assert entry["planned_target"] == "owner/example@v2.0.0"
     dates.assert_not_called()
+
+
+def test_recursive_scan_shares_worker_pool_preserving_project_targets(tmp_path, registry):
+    first = project(tmp_path / "a", ["first>=1.0"])
+    second = project(tmp_path / "b", ["second>=1.0"])
+    first.write_text(first.read_text().replace('name = "demo"', 'name = "a"\nrequires-python = ">=3.11"'))
+    second.write_text(second.read_text().replace('name = "demo"', 'name = "b"\nrequires-python = ">=3.13"'))
+    barrier = Barrier(2)
+    targets = {}
+
+    def lookup(name, *, python_version, **kwargs):
+        targets[name] = str(python_version)
+        barrier.wait(timeout=5)
+        return PypiResolution("2.0", None, None)
+
+    with patch("taze.core.resolution.fetch_pypi_info", side_effect=lookup):
+        result = invoke(tmp_path, "--recursive", "--concurrency", "2", "--json", "--dry-run")
+    assert result.exit_code == 0, result.output
+    assert targets == {"first": "3.11", "second": "3.13"}
+    data = json.loads(result.stdout)
+    assert list(data) == [str(first), str(second)]
+    assert [data[str(path)]["dependencies"][0]["planned_target"] for path in (first, second)] == [
+        "first>=2.0",
+        "second>=2.0",
+    ]
