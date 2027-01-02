@@ -327,7 +327,8 @@ def _resolve(workspace: Workspace, policy: ResolvePolicy, cfg: TazeConfig) -> Re
         )
         for (path, label), infos in zip(keys, results, strict=True):
             resolved[path][label] = infos
-    save_cache(cache)
+    if cache.has_updates:
+        save_cache(cache)
     if github.rate_limit_hit and not cfg.silent:
         error_console.print(
             "[yellow]![/]  GitHub API rate limit reached; set [cyan]GITHUB_TOKEN[/] or run [cyan]gh auth login[/] "

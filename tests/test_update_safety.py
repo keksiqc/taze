@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import time
 import tomllib
 from datetime import UTC, datetime
 from threading import Barrier
@@ -720,3 +722,30 @@ def test_recursive_scan_shares_worker_pool_preserving_project_targets(tmp_path, 
         "first>=2.0",
         "second>=2.0",
     ]
+
+
+def test_warm_scan_does_not_rewrite_registry_cache(tmp_path, monkeypatch):
+    from taze.io.cache import cache_path, save_cache
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    path = project(tmp_path, ["demo-dep>=1.0"])
+    save_cache({"demo-dep": metadata()})
+    cached = cache_path()
+    stamp = time.time() - 60
+    os.utime(cached, (stamp, stamp))
+    before = cached.read_bytes()
+    before_mtime = cached.stat().st_mtime_ns
+    with patch("taze.registries.pypi._request") as lookup:
+        result = invoke(tmp_path, "--json", "--dry-run")
+    assert result.exit_code == 0, result.output
+    lookup.assert_not_called()
+    assert cached.read_bytes() == before
+    assert cached.stat().st_mtime_ns == before_mtime
+    assert json.loads(result.stdout)[str(path)]["dependencies"][0]["planned_target"] == "demo-dep>=2.0"
+
+    with patch("taze.registries.pypi._request", return_value=metadata("3.0")) as lookup:
+        result = invoke(tmp_path, "--json", "--dry-run", "--force")
+    assert result.exit_code == 0, result.output
+    lookup.assert_called_once()
+    assert cached.read_bytes() != before
+    assert json.loads(result.stdout)[str(path)]["dependencies"][0]["planned_target"] == "demo-dep>=3.0"

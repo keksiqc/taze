@@ -104,3 +104,14 @@ class TestSaveAndLoadCache:
         tags = [{"name": "v4", "commit": {"sha": "0" * 40}}]
         save_cache({"github:actions/checkout": tags})
         assert load_cache()["github:actions/checkout"] == tags
+
+    def test_scan_update_tracking_distinguishes_hits_failures_and_successes(self, monkeypatch, tmp_path: Path) -> None:
+        _use_tmp_cache(monkeypatch, tmp_path)
+        save_cache({"old": {"info": {}}})
+        cache = load_cache()
+        assert not cache.has_updates
+        assert cache.get_or_fetch("old", lambda: None) == {"info": {}}
+        assert cache.get_or_fetch("failed", lambda: None) is None
+        assert not cache.has_updates
+        assert cache.get_or_fetch("fresh", dict) == {}
+        assert cache.has_updates
